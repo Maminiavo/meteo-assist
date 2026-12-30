@@ -39,17 +39,30 @@ jobs:
       - name: 5. Vérification statique du code (Analyze)
         run: flutter analyze --no-fatal-infos
 
-      - name: 6. Compilation de l'APK Release
+      - name: 6. Configuration de la signature Android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+          echo "storePassword=$KEYSTORE_PASSWORD" > android/key.properties
+          echo "keyPassword=$KEY_PASSWORD" >> android/key.properties
+          echo "keyAlias=$KEY_ALIAS" >> android/key.properties
+          echo "storeFile=upload-keystore.jks" >> android/key.properties
+
+      - name: 7. Compilation de l'APK Release signé
         run: flutter build apk --release
 
-      - name: 7. Sauvegarde de l'APK généré (Artifact)
+      - name: 8. Sauvegarde de l'APK généré (Artifact)
         uses: actions/upload-artifact@v4
         with:
           name: Meteo-Assist-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
           retention-days: 14
 
-      - name: 8. Publication automatique sur GitHub Releases
+      - name: 9. Publication automatique sur GitHub Releases
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
