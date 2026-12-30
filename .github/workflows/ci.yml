@@ -1,14 +1,19 @@
-name: Build & Vérification Météo Assist
+name: Build & Release Météo Assist
 
 on:
   push:
     branches: [ main, master ]
+    tags:
+      - 'v*'
   pull_request:
     branches: [ main, master ]
 
+permissions:
+  contents: write
+
 jobs:
   build_android:
-    name: Analyse et Compilation APK
+    name: Analyse, Compilation et Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -43,3 +48,10 @@ jobs:
           name: Meteo-Assist-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
           retention-days: 14
+
+      - name: 8. Publication automatique sur GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/app/outputs/flutter-apk/app-release.apk
+          generate_release_notes: true
