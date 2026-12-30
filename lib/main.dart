@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:ui' show PlatformDispatcher;
+import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -28,6 +30,12 @@ Future<void> main() async {
 Future<void> _initBackgroundServices() async {
   try {
     await CycloneFcmService.initFcm().timeout(const Duration(seconds: 5));
+    // Active Crashlytics une fois Firebase initialisé
+    FlutterError.onError = FirebaseCrashlytics.instance.recordFlutterFatalError;
+    PlatformDispatcher.instance.onError = (error, stack) {
+      FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
+      return true;
+    };
   } catch (_) {
     // Hors ligne : Firebase se synchronisera automatiquement dès le retour d'Internet.
   }
