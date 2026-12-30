@@ -1,0 +1,3615 @@
+﻿=== lib\main.dart ===
+import 'dart:async';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'screens/home_screen.dart';
+import 'screens/welcome_screen.dart';
+import 'services/cyclone_fcm_service.dart';
+import 'services/notification_service.dart';
+import 'settings/app_settings.dart';
+import 'theme.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await AppSettings.I.load();
+  // La prÃ©sentation ne s'affiche qu'Ã  la toute premiÃ¨re ouverture.
+  final prefs = await SharedPreferences.getInstance();
+  final showIntro = !(prefs.getBool('intro_seen') ?? false);
+
+  // DÃ©marre l'interface immÃ©diatement (100 % fonctionnel en mode avion)
+  runApp(MeteoApp(showIntro: showIntro));
+
+  // Initialise Firebase et les notifications en arriÃ¨re-plan sans bloquer l'Ã©cran
+  if (!kIsWeb) {
+    unawaited(_initBackgroundServices());
+  }
+}
+
+Future<void> _initBackgroundServices() async {
+  try {
+    await CycloneFcmService.initFcm().timeout(const Duration(seconds: 5));
+  } catch (_) {
+    // Hors ligne : Firebase se synchronisera automatiquement dÃ¨s le retour d'Internet.
+  }
+  try {
+    await setupNotifications();
+  } catch (_) {}
+}
+
+class MeteoApp extends StatelessWidget {
+  final bool showIntro;
+  const MeteoApp({super.key, required this.showIntro});
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: AppSettings.I,
+    builder: (context, _) => MaterialApp(
+      title: 'MÃ©tÃ©o Assist',
+      debugShowCheckedModeBanner: false,
+      theme: buildTheme(),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context)
+            .copyWith(textScaler: TextScaler.linear(AppSettings.I.textScale)),
+        child: child!,
+      ),
+      home: showIntro ? const WelcomeScreen() : const HomeScreen(),
+    ),
+  );
+}
+=== lib\theme.dart ===
+import 'package:material_ui/material_ui.dart';
+import 'package:google_fonts/google_fonts.dart';
+
+class Palette {
+  static const ok = Color(0xFF4CD08B);
+  static const alerte = Color(0xFFFFC53D);
+  static const danger = Color(0xFFFF6B5E);
+  static const surface = Color(0xFF16222B);
+}
+
+/// ThÃ¨me global : le fond change avec la mÃ©tÃ©o et le moment de la journÃ©e.
+List<Color> skyColors(int code, bool isDay) {
+  if (code >= 95) return const [Color(0xFF1A1426), Color(0xFF4A3B63)]; // orage
+  if (code >= 51 && code <= 82) {
+    return const [Color(0xFF1B2836), Color(0xFF3B5166)]; // pluie
+  }
+  if (code >= 45) return const [Color(0xFF33404C), Color(0xFF65727F)]; // brouillard, neige
+  if (!isDay) {
+    return code <= 2
+        ? const [Color(0xFF0A1330), Color(0xFF1D2F5C)] // nuit claire
+        : const [Color(0xFF121A2B), Color(0xFF2A3548)]; // nuit nuageuse
+  }
+  if (code == 0) return const [Color(0xFF0D3B7A), Color(0xFF2E7FC9)]; // grand soleil
+  if (code <= 2) return const [Color(0xFF204A78), Color(0xFF5282B3)]; // peu nuageux
+  return const [Color(0xFF38495A), Color(0xFF6A7C8D)]; // couvert
+}
+
+ThemeData buildTheme() {
+  final base = ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.dark,
+    colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xFF2E7FC9), brightness: Brightness.dark),
+    scaffoldBackgroundColor: Palette.surface,
+  );
+  return base.copyWith(
+    bottomSheetTheme:
+    const BottomSheetThemeData(backgroundColor: Palette.surface),
+    textTheme: GoogleFonts.atkinsonHyperlegibleTextTheme(base.textTheme),
+  );
+}
+=== lib\data\cities.dart ===
+import '../models/weather.dart';
+
+/// Villes, quartiers et localitÃ©s de Madagascar.
+/// CoordonnÃ©es approximatives (centre de la zone). La recherche en ligne
+/// permet de trouver d'autres lieux.
+const kCities = <City>[
+  // Grandes villes
+  City('Antananarivo', 'Madagascar', -18.9137, 47.5361),
+  City('Toamasina', 'Madagascar', -18.1492, 49.4023),
+  City('Antsirabe', 'Madagascar', -19.8659, 47.0333),
+  City('Mahajanga', 'Madagascar', -15.7167, 46.3167),
+  City('Toliara', 'Madagascar', -23.3500, 43.6667),
+  City('Fianarantsoa', 'Madagascar', -21.4536, 47.0856),
+  City('Antsiranana', 'Madagascar', -12.2787, 49.2917),
+  City('Morondava', 'Madagascar', -20.2833, 44.2833),
+  City('Nosy Be', 'Madagascar', -13.3167, 48.2667),
+  City('Ambositra', 'Madagascar', -20.5333, 47.2500),
+  City('Manakara', 'Madagascar', -22.1500, 48.0167),
+  City('Taolagnaro', 'Madagascar', -25.0319, 46.9881),
+  City('Sambava', 'Madagascar', -14.2667, 50.1667),
+  City('Antalaha', 'Madagascar', -14.9000, 50.2833),
+  City('Maroantsetra', 'Madagascar', -15.4333, 49.7500),
+  City('Ambatondrazaka', 'Madagascar', -17.8333, 48.4167),
+  City('Moramanga', 'Madagascar', -18.9333, 48.2333),
+  // Quartiers et communes d'Antananarivo
+  City('Analakely', 'Madagascar', -18.9094, 47.5250, 'Antananarivo'),
+  City('Isotry', 'Madagascar', -18.9190, 47.5140, 'Antananarivo'),
+  City('Anosizato', 'Madagascar', -18.9340, 47.4850, 'Antananarivo'),
+  City('Alasora', 'Madagascar', -18.9750, 47.5650, 'Antananarivo'),
+  City('Ambohijatovo', 'Madagascar', -18.9140, 47.5300, 'Antananarivo'),
+  City('Andravoahangy', 'Madagascar', -18.9060, 47.5310, 'Antananarivo'),
+  City('Ankadifotsy', 'Madagascar', -18.9030, 47.5380, 'Antananarivo'),
+  City('Behoririka', 'Madagascar', -18.9040, 47.5240, 'Antananarivo'),
+  City('Ambohimanarina', 'Madagascar', -18.8830, 47.5160, 'Antananarivo'),
+  City('Ivandry', 'Madagascar', -18.8800, 47.5330, 'Antananarivo'),
+  City('Ankorondrano', 'Madagascar', -18.8870, 47.5230, 'Antananarivo'),
+  City('Andraharo', 'Madagascar', -18.8960, 47.5320, 'Antananarivo'),
+  City('Ambatobe', 'Madagascar', -18.8700, 47.5600, 'Antananarivo'),
+  City('67 Ha', 'Madagascar', -18.9290, 47.5190, 'Antananarivo'),
+  City('Andohatapenaka', 'Madagascar', -18.9160, 47.5000, 'Antananarivo'),
+  City('Itaosy', 'Madagascar', -18.9420, 47.4640, 'Antananarivo'),
+  City('Tanjombato', 'Madagascar', -18.9780, 47.5250, 'Antananarivo'),
+  City('Ambanidia', 'Madagascar', -18.9350, 47.5400, 'Antananarivo'),
+  City('Ampitatafika', 'Madagascar', -18.9770, 47.5100, 'Antananarivo'),
+  City('Ankadimbahoaka', 'Madagascar', -18.9560, 47.5250, 'Antananarivo'),
+  City('Ambohimangakely', 'Madagascar', -18.9420, 47.5950, 'Antananarivo'),
+  City('Talatamaty', 'Madagascar', -18.8540, 47.4550, 'Antananarivo'),
+  City('Ambohidratrimo', 'Madagascar', -18.8167, 47.4167, 'Antananarivo'),
+  City('Ambohimanga Rova', 'Madagascar', -18.7660, 47.5660, 'Antananarivo'),
+  // Autres localitÃ©s
+  City('Andasibe', 'Madagascar', -18.9330, 48.4170, 'Alaotra-Mangoro'),
+  City('Ampefy', 'Madagascar', -19.0330, 46.7330, 'Itasy'),
+  City('Miarinarivo', 'Madagascar', -18.9500, 46.9000, 'Itasy'),
+  City('Arivonimamo', 'Madagascar', -19.0170, 47.1830, 'Itasy'),
+  City('Ambatolampy', 'Madagascar', -19.3830, 47.4170, 'Vakinankaratra'),
+  City('Betafo', 'Madagascar', -19.8330, 46.8500, 'Vakinankaratra'),
+  City('Ambohimahasoa', 'Madagascar', -21.1000, 47.2170, 'Haute Matsiatra'),
+  City('Ranomafana', 'Madagascar', -21.2500, 47.4170, 'Vatovavy'),
+  City('Mananjary', 'Madagascar', -21.2170, 48.3330, 'Vatovavy'),
+  City('Nosy Varika', 'Madagascar', -20.5830, 48.5330, 'Vatovavy'),
+  City('Farafangana', 'Madagascar', -22.8170, 47.8330, 'Atsimo-Atsinanana'),
+  City('Ihosy', 'Madagascar', -22.4000, 46.1170, 'Ihorombe'),
+  City('Ambovombe', 'Madagascar', -25.1670, 46.0830, 'Androy'),
+  City('Ifaty', 'Madagascar', -23.1500, 43.6170, 'Atsimo-Andrefana'),
+  City('Anakao', 'Madagascar', -23.6500, 43.6330, 'Atsimo-Andrefana'),
+  City('Ampanihy', 'Madagascar', -24.7000, 44.7500, 'Atsimo-Andrefana'),
+  City('Morombe', 'Madagascar', -21.7500, 43.3670, 'Atsimo-Andrefana'),
+  City('Belo sur Tsiribihina', 'Madagascar', -19.7000, 44.5330, 'Menabe'),
+  City('Maintirano', 'Madagascar', -18.0670, 44.0170, 'Melaky'),
+  City('Besalampy', 'Madagascar', -16.7500, 44.5000, 'Melaky'),
+  City('Marovoay', 'Madagascar', -16.1000, 46.6500, 'Boeny'),
+  City('Antsohihy', 'Madagascar', -14.8670, 47.9830, 'Sofia'),
+  City('Port-BergÃ©', 'Madagascar', -15.5500, 47.6170, 'Sofia'),
+  City('Analalava', 'Madagascar', -14.6330, 47.7670, 'Sofia'),
+  City('Ambanja', 'Madagascar', -13.6830, 48.4500, 'Diana'),
+  City('Ambilobe', 'Madagascar', -13.2000, 49.0500, 'Diana'),
+  City('Vohemar', 'Madagascar', -13.3670, 50.0000, 'Sava'),
+  City('Andapa', 'Madagascar', -14.6500, 49.6500, 'Sava'),
+  City('Mananara Nord', 'Madagascar', -16.1670, 49.7670, 'Analanjirofo'),
+  City('Fenoarivo Atsinanana', 'Madagascar', -17.3830, 49.4170, 'Analanjirofo'),
+  City('Sainte-Marie', 'Madagascar', -17.0000, 49.8500, 'Analanjirofo'),
+  City('Vatomandry', 'Madagascar', -19.3330, 48.9830, 'Atsinanana'),
+  City('Mahanoro', 'Madagascar', -19.9000, 48.8000, 'Atsinanana'),
+];
+=== lib\models\weather.dart ===
+import 'package:material_ui/material_ui.dart';
+import '../settings/app_settings.dart';
+import '../settings/strings.dart';
+
+enum Level { ok, vigilance, alerte }
+
+class Advice {
+  final Level level;
+  final String text;
+  const Advice(this.level, this.text);
+}
+
+/// Risque mÃ©tÃ©o prÃ©vu dans les 72 prochaines heures (vent, pluie).
+/// kind : 'wind', 'cyclone' ou 'rain'.
+class Hazard {
+  final Level level;
+  final String kind, title, text;
+  final DateTime? when; // moment prÃ©vu de l'Ã©vÃ©nement, s'il est connu
+  const Hazard(this.level, this.kind, this.title, this.text, [this.when]);
+}
+
+class City {
+  final String name, country, parent;
+  final double lat, lon;
+  const City(this.name, this.country, this.lat, this.lon, [this.parent = '']);
+
+  factory City.fromGeo(Map<String, dynamic> j) => City(
+    j['name'],
+    j['country'] ?? '',
+    (j['latitude'] as num).toDouble(),
+    (j['longitude'] as num).toDouble(),
+    (j['admin1'] ?? '') as String,
+  );
+
+  factory City.fromJson(Map<String, dynamic> j) =>
+      City(j['name'], j['country'], j['lat'], j['lon'], j['parent'] ?? '');
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'country': country,
+    'lat': lat,
+    'lon': lon,
+    'parent': parent
+  };
+}
+
+class HourForecast {
+  final DateTime time;
+  final double temp, gust, rainMm, cape;
+  final int code, rainProb;
+  const HourForecast(
+      this.time, this.temp, this.code, this.rainProb, this.gust, this.rainMm, [this.cape = 0]);
+
+  /// Orage annoncÃ© par le modÃ¨le, ou forte pluie dans une atmosphÃ¨re trÃ¨s instable (CAPE).
+  bool get stormy => code >= 95 || (cape >= 1500 && (code == 65 || code == 82));
+}
+
+class DayForecast {
+  final DateTime date;
+  final int code, rainProb;
+  final double tMax, tMin, rain;
+  const DayForecast(
+      this.date, this.code, this.tMax, this.tMin, this.rain, this.rainProb);
+}
+
+String whenLabel(DateTime t) {
+  final now = DateTime.now();
+  final diff = DateTime(t.year, t.month, t.day)
+      .difference(DateTime(now.year, now.month, now.day))
+      .inDays;
+  final day = diff == 0
+      ? tr('today_lc')
+      : diff == 1
+      ? tr('tomorrow_lc')
+      : tr('dl${t.weekday}');
+  return '$day ${tr('around', {'h': t.hour})}';
+}
+
+class Weather {
+  final double temp, feels, humidity, wind, gust, pressure, visibilityKm, uv, rain;
+  final int code, windDir;
+  final bool isDay;
+  final DateTime sunrise, sunset, updated;
+  final List<HourForecast> hours; // jusqu'Ã  72 h
+  final List<DayForecast> days;
+  final double cloud; // nÃ©bulositÃ© en %, -1 si inconnue
+  final DateTime? cachedAt; // non nul = prÃ©visions enregistrÃ©es (hors connexion)
+
+  const Weather({
+    required this.temp,
+    required this.feels,
+    required this.humidity,
+    required this.wind,
+    required this.gust,
+    required this.pressure,
+    required this.visibilityKm,
+    required this.uv,
+    required this.rain,
+    required this.code,
+    required this.windDir,
+    required this.isDay,
+    required this.sunrise,
+    required this.sunset,
+    required this.updated,
+    required this.hours,
+    required this.days,
+    this.cloud = -1,
+    this.cachedAt,
+  });
+
+  factory Weather.fromJson(Map<String, dynamic> j, {DateTime? cachedAt}) {
+    final c = j['current'];
+    final d = j['daily'];
+    final h = j['hourly'];
+    double n(dynamic v) => (v as num?)?.toDouble() ?? 0;
+    int i0(dynamic v) => (v as num?)?.toInt() ?? 0;
+    String two(int v) => v.toString().padLeft(2, '0');
+    double capeAt(int i) {
+      final a = h['cape'] as List?; // absent des anciennes copies enregistrÃ©es
+      return a == null || i >= a.length ? 0.0 : n(a[i]);
+    }
+    double cloudAt(int i) {
+      final a = h['cloud_cover'] as List?;
+      return a == null || i >= a.length || a[i] == null ? -1.0 : n(a[i]);
+    }
+    final now = DateTime.now();
+    final live = cachedAt == null;
+
+    // DonnÃ©es enregistrÃ©es : on repart de l'heure actuelle du tÃ©lÃ©phone.
+    final ht = h['time'] as List;
+    final nowKey = live
+        ? (c['time'] as String).substring(0, 13)
+        : '${now.year}-${two(now.month)}-${two(now.day)}T${two(now.hour)}';
+    var start = ht.indexWhere((t) => (t as String).startsWith(nowKey));
+    if (start < 0) start = 0;
+    final end = start + 72 > ht.length ? ht.length : start + 72;
+
+    final dt = d['time'] as List;
+    var d0 = 0;
+    if (!live) {
+      final today = '${now.year}-${two(now.month)}-${two(now.day)}';
+      d0 = dt.indexWhere((t) => (t as String).compareTo(today) >= 0);
+      if (d0 < 0) d0 = 0;
+    }
+    final sunrise = DateTime.parse(d['sunrise'][d0]);
+    final sunset = DateTime.parse(d['sunset'][d0]);
+
+    return Weather(
+      temp: n(live ? c['temperature_2m'] : h['temperature_2m'][start]),
+      feels: n(c['apparent_temperature']),
+      humidity: n(c['relative_humidity_2m']),
+      wind: n(c['wind_speed_10m']),
+      gust: n(live ? c['wind_gusts_10m'] : h['wind_gusts_10m'][start]),
+      pressure: n(c['surface_pressure']),
+      visibilityKm: n(h['visibility'][start]) / 1000,
+      uv: n(d['uv_index_max'][d0]),
+      rain: n(live ? c['precipitation'] : h['precipitation'][start]),
+      code: i0(live ? c['weather_code'] : h['weather_code'][start]),
+      windDir: i0(c['wind_direction_10m']),
+      isDay: live ? i0(c['is_day']) == 1 : now.isAfter(sunrise) && now.isBefore(sunset),
+      cloud: live ? ((c['cloud_cover'] as num?)?.toDouble() ?? -1) : cloudAt(start),
+      sunrise: sunrise,
+      sunset: sunset,
+      updated: cachedAt ?? now,
+      cachedAt: cachedAt,
+      hours: [
+        for (var i = start; i < end; i++)
+          HourForecast(
+              DateTime.parse(ht[i]),
+              n(h['temperature_2m'][i]),
+              i0(h['weather_code'][i]),
+              i0(h['precipitation_probability'][i]),
+              n(h['wind_gusts_10m'][i]),
+              n(h['precipitation'][i]),
+              capeAt(i)),
+      ],
+      days: [
+        for (var i = d0; i < dt.length; i++)
+          DayForecast(
+              DateTime.parse(dt[i]),
+              i0(d['weather_code'][i]),
+              n(d['temperature_2m_max'][i]),
+              n(d['temperature_2m_min'][i]),
+              n(d['precipitation_sum'][i]),
+              i0(d['precipitation_probability_max'][i])),
+      ],
+    );
+  }
+
+  double get tMax => days.first.tMax;
+  double get tMin => days.first.tMin;
+  double get capeNow => hours.isEmpty ? 0 : hours.first.cape;
+  int get pop => hours.isEmpty ? 0 : hours.first.rainProb;
+  double get rainNow => hours.isEmpty ? rain : (rain > hours.first.rainMm ? rain : hours.first.rainMm);
+
+  /// Famille de ciel actuelle (voir [skyKeyFor]) ; le texte est tr('c_<clÃ©>').
+  String get skyKey => skyKeyFor(
+    code: code,
+    pop: pop,
+    cloud: cloud,
+    rainMm: rainNow,
+    cape: capeNow,
+    wind: wind,
+    gust: gust,
+    visKm: visibilityKm,
+    humidity: humidity,
+    isDay: isDay,
+  );
+
+  String get label => tr('c_$skyKey');
+  bool get isStorm => _stormKeys.contains(skyKey);
+  bool get showSun => skyKey == 'sunny' || skyKey == 'mostly_sunny';
+  IconData get icon => skyIcon(skyKey);
+  int get effectCode => effectCodeFor(skyKey);
+
+  static const _stormKeys = {
+    'thunder', 'thunder_h', 'thunder_scattered', 'thunder_isolated', 'thundershower', 'thunder_rain_l',
+  };
+
+  /// Choisit le ciel Ã  afficher, comme les grandes applications mÃ©tÃ©o.
+  /// - code : code mÃ©tÃ©o OMM (WMO) du modÃ¨le ;
+  /// - pop : probabilitÃ© de prÃ©cipitation (%), avec le vocabulaire du NWS :
+  ///   20 % faible risque, 30 Ã  50 % risque / Ã©pars, 60 Ã  70 % probable / nombreux ;
+  /// - cloud : nÃ©bulositÃ© (%), convertie en huitiÃ¨mes (oktas) ;
+  /// - rainMm : pluie de l'heure ; faible < 2,5 mm/h, modÃ©rÃ©e jusqu'Ã  7,6 mm/h,
+  ///   forte au-delÃ  (violente > 50 mm/h) ;
+  /// - cape : Ã©nergie convective (J/kg), instable Ã  partir de 1500 (seuil indicatif).
+  static String skyKeyFor({
+    required int code,
+    int pop = 0,
+    double cloud = -1,
+    double rainMm = -1,
+    double cape = 0,
+    double wind = 0,
+    double gust = 0,
+    double visKm = 99,
+    double humidity = 0,
+    bool isDay = true,
+  }) {
+    final windy = wind >= 40 || gust >= 65; // vent fort : 6 Beaufort et plus
+    final unstable = cape >= 1500;
+    final rainCode = (code >= 51 && code <= 67) || (code >= 80 && code <= 82);
+
+    // 1. Orages
+    if (code >= 96) return 'thunder_h'; // avec grÃªle
+    if (code == 95) return pop >= 60 ? 'thunder' : pop >= 30 ? 'thunder_scattered' : 'thunder_isolated';
+    if (rainCode && unstable) {
+      if (code == 65 || code == 82) return 'thunder';
+      if (code == 61 || code == 80 || code <= 57) return 'thunder_rain_l';
+      return 'thundershower';
+    }
+
+    // 2. Pluie et averses (la bruine est classÃ©e en pluie faible)
+    if (rainCode) {
+      if (windy) return 'wind_rain';
+      if (code >= 80) {
+        if (pop < 30) return 'chance_showers';
+        if (pop < 60) return 'scattered_showers';
+        return code == 80 ? 'showers_l' : code == 81 ? 'showers' : 'showers_h';
+      }
+      if (code <= 57 || code == 61) return 'rain_l';
+      final known = rainMm >= 0;
+      if (code == 63) return known && rainMm < 2.5 ? 'rain_lm' : 'rain';
+      if (code == 65) return known && rainMm < 7.6 ? 'rain_mh' : 'rain_h';
+      return 'rain'; // pluie verglaÃ§ante (66, 67)
+    }
+
+    // 3. VisibilitÃ© rÃ©duite
+    if (code == 45 || code == 48 || visKm < 1) return 'fog';
+    if (visKm < 5) return 'mist';
+
+    // 4. Neige
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) return 'snow';
+
+    // 5. Vent par temps sec
+    if (windy) return 'windy';
+
+    // 6. Ciel sec mais pluie ou orage possibles
+    if (unstable && pop >= 30) return 'thunder_chance';
+    if (pop >= 60) return 'probable_showers';
+    if (pop >= 30) return 'chance_showers';
+
+    // 7. NÃ©bulositÃ© en huitiÃ¨mes
+    final oktas = cloud >= 0
+        ? (cloud / 12.5).round()
+        : (code == 0 ? 0 : code == 1 ? 2 : code == 2 ? 4 : 8);
+    if (oktas == 0) return isDay ? 'sunny' : 'clear_night';
+    if (oktas <= 2) return isDay ? 'mostly_sunny' : 'mostly_clear_night';
+    if (oktas <= 5) return 'partly';
+    if (oktas == 6) return 'mostly_cloudy';
+    return 'cloudy';
+  }
+
+  static IconData skyIcon(String key) {
+    if (key.startsWith('thunder')) return Icons.thunderstorm;
+    switch (key) {
+      case 'sunny':
+      case 'mostly_sunny':
+        return Icons.wb_sunny;
+      case 'clear_night':
+      case 'mostly_clear_night':
+        return Icons.nightlight_round;
+      case 'partly':
+        return Icons.cloud_queue;
+      case 'mostly_cloudy':
+      case 'cloudy':
+        return Icons.cloud;
+      case 'fog':
+      case 'mist':
+        return Icons.foggy;
+      case 'windy':
+      case 'wind_rain':
+        return Icons.air;
+      case 'snow':
+        return Icons.ac_unit;
+      case 'showers':
+      case 'showers_h':
+      case 'scattered_showers':
+        return Icons.umbrella;
+      default:
+        return Icons.water_drop;
+    }
+  }
+
+  /// Code utilisÃ© par l'animation de pluie : 95 orage, 82 forte, 63 pluie, 53 faible.
+  static int effectCodeFor(String key) {
+    if (key.startsWith('thunder') && key != 'thunder_chance') return 95;
+    switch (key) {
+      case 'rain_h':
+      case 'rain_mh':
+      case 'showers_h':
+        return 82;
+      case 'rain':
+      case 'rain_lm':
+      case 'showers':
+      case 'wind_rain':
+        return 63;
+      case 'rain_l':
+      case 'showers_l':
+      case 'scattered_showers':
+        return 53;
+      default:
+        return 3;
+    }
+  }
+
+  /// Ciel d'une journÃ©e ou d'un code mÃ©tÃ©o (sans nÃ©bulositÃ© ni intensitÃ© connues).
+  static String labelFor(int code, {int pop = 0, double cape = 0, bool isDay = true}) =>
+      tr('c_${skyKeyFor(code: code, pop: pop, cape: cape, isDay: isDay)}');
+
+  static String dayLabel(DayForecast d) => labelFor(d.code, pop: d.rainProb);
+
+  static IconData iconFor(int code, [bool day = true]) {
+    if (code == 0) return day ? Icons.wb_sunny : Icons.nightlight_round;
+    if (code <= 2) return Icons.cloud_queue;
+    if (code == 3) return Icons.cloud;
+    if (code <= 48) return Icons.foggy;
+    if (code <= 67) return Icons.water_drop;
+    if (code <= 77) return Icons.ac_unit;
+    if (code <= 82) return Icons.umbrella;
+    return Icons.thunderstorm;
+  }
+
+  String get windDirLabel {
+    const p = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
+    return p[((windDir + 22.5) / 45).floor() % 8];
+  }
+
+  String get uvLabel {
+    if (uv < 3) return tr('uv_low');
+    if (uv < 6) return tr('uv_mod');
+    if (uv < 8) return tr('uv_high');
+    if (uv < 11) return tr('uv_vhigh');
+    return tr('uv_ext');
+  }
+
+  /// Risque vent / pluie sur 72 h. Seuils indicatifs calculÃ©s depuis le
+  /// modÃ¨le de prÃ©vision : ce ne sont PAS des avis officiels.
+  Hazard? get hazard {
+    if (hours.isEmpty) return null;
+    final s = AppSettings.I;
+    var top = hours.first;
+    for (final h in hours) {
+      if (h.gust > top.gust) top = h;
+    }
+    double sum(int a, int b) =>
+        hours.skip(a).take(b - a).fold(0.0, (x, h) => x + h.rainMm);
+    final r24 = [sum(0, 24), sum(24, 48), sum(48, 72)].reduce((a, b) => a > b ? a : b);
+    final p = {'g': s.wind(top.gust), 'when': whenLabel(top.time), 'r': s.rainAmt(r24)};
+
+    Hazard? windH;
+    if (top.gust >= 118) {
+      windH = Hazard(Level.alerte, 'cyclone', tr('hz_cyc_t'), tr('hz_cyc', p), top.time);
+    } else if (top.gust >= 89) {
+      windH = Hazard(Level.alerte, 'cyclone', tr('hz_storm_t'), tr('hz_storm', p), top.time);
+    } else if (top.gust >= 63) {
+      windH = Hazard(Level.vigilance, 'wind', tr('hz_wind_t'), tr('hz_wind', p), top.time);
+    }
+
+    Hazard? rainH;
+    if (r24 >= 100) {
+      rainH = Hazard(Level.alerte, 'rain', tr('hz_torr_t'), tr('hz_torr', p));
+    } else if (r24 >= 50) {
+      rainH = Hazard(Level.vigilance, 'rain', tr('hz_rain_t'), tr('hz_rain', p));
+    }
+
+    // Averse trÃ¨s forte sur une seule heure, mÃªme si le cumul de 24 h reste modeste
+    final burst = hours.take(12).fold<HourForecast?>(null, (m, h) => m == null || h.rainMm > m.rainMm ? h : m);
+    if (burst != null && burst.rainMm >= 10) {
+      final pb = {'r': s.rainAmt(burst.rainMm), 'when': whenLabel(burst.time)};
+      final burstH = burst.rainMm >= 25
+          ? Hazard(Level.alerte, 'rain', tr('hz_burst2_t'), tr('hz_burst', pb), burst.time)
+          : Hazard(Level.vigilance, 'rain', tr('hz_burst_t'), tr('hz_burst', pb), burst.time);
+      if (rainH == null || burstH.level.index >= rainH.level.index) rainH = burstH;
+    }
+
+    if (windH != null && (rainH == null || windH.level.index >= rainH.level.index)) {
+      return windH;
+    }
+    return rainH;
+  }
+
+  /// Conseil sur les conditions actuelles.
+  Advice get advice {
+    final next = hours.take(12).map((e) => e.rainProb);
+    final maxProb = next.isEmpty ? 0 : next.reduce((a, b) => a > b ? a : b);
+    if (code >= 95 || isStorm || wind >= 60 || gust >= 90) {
+      return Advice(Level.alerte, tr('adv_storm'));
+    }
+    if (maxProb >= 70 || rain >= 5) return Advice(Level.vigilance, tr('adv_rain'));
+    if (temp >= 32 || feels >= 35) return Advice(Level.vigilance, tr('adv_heat'));
+    if (uv >= 8) return Advice(Level.vigilance, tr('adv_uv'));
+    return Advice(Level.ok, tr('adv_ok'));
+  }
+}
+=== lib\screens\city_picker.dart ===
+import 'package:material_ui/material_ui.dart';
+import '../data/cities.dart';
+import '../models/weather.dart';
+import '../services/weather_service.dart';
+import '../settings/strings.dart';
+
+/// Feuille de sÃ©lection : renvoie un [City], ou la chaÃ®ne 'gps'.
+class CityPicker extends StatefulWidget {
+  final bool autofocus, allowGps;
+  const CityPicker({super.key, this.autofocus = false, this.allowGps = true});
+  @override
+  State<CityPicker> createState() => _CityPickerState();
+}
+
+class _CityPickerState extends State<CityPicker> {
+  final _service = WeatherService();
+  String _q = '';
+  bool _busy = false;
+  List<City> _online = [];
+
+  List<City> get _local {
+    final q = _q.trim().toLowerCase();
+    return kCities
+        .where((c) =>
+    c.name.toLowerCase().contains(q) || c.parent.toLowerCase().contains(q))
+        .toList();
+  }
+
+  Future<void> _searchOnline() async {
+    if (_q.trim().length < 2) return;
+    setState(() => _busy = true);
+    try {
+      _online = await _service.searchCity(_q.trim());
+    } catch (_) {
+      _online = [];
+    }
+    if (mounted) setState(() => _busy = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final h = MediaQuery.of(context).size.height * 0.75;
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SizedBox(
+        height: h,
+        child: Column(children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: TextField(
+              autofocus: widget.autofocus,
+              textInputAction: TextInputAction.search,
+              decoration: InputDecoration(
+                  prefixIcon: const Icon(Icons.search),
+                  hintText: tr('search_hint'),
+                  border: const OutlineInputBorder()),
+              onChanged: (v) => setState(() {
+                _q = v;
+                _online = [];
+              }),
+              onSubmitted: (_) => _searchOnline(),
+            ),
+          ),
+          if (widget.allowGps) ...[
+            ListTile(
+              leading: const Icon(Icons.my_location),
+              title: Text(tr('my_position')),
+              onTap: () => Navigator.pop(context, 'gps'),
+            ),
+            const Divider(height: 1),
+          ],
+          Expanded(
+            child: ListView(children: [
+              for (final c in _local)
+                ListTile(
+                    leading: Icon(c.parent.isEmpty
+                        ? Icons.location_city
+                        : Icons.holiday_village_outlined),
+                    title: Text(c.name),
+                    subtitle: c.parent.isEmpty ? null : Text(c.parent),
+                    onTap: () => Navigator.pop(context, c)),
+              if (_busy)
+                const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Center(child: CircularProgressIndicator())),
+              if (_online.isNotEmpty)
+                Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                    child: Text(tr('other_results'))),
+              for (final c in _online)
+                ListTile(
+                    leading: const Icon(Icons.public),
+                    title: Text(c.name),
+                    subtitle:
+                    Text(c.parent.isEmpty ? c.country : '${c.parent}, ${c.country}'),
+                    onTap: () => Navigator.pop(context, c)),
+              if (_q.trim().length >= 2 && _online.isEmpty && !_busy)
+                ListTile(
+                    leading: const Icon(Icons.travel_explore),
+                    title: Text(tr('search_world', {'q': _q.trim()})),
+                    onTap: _searchOnline),
+            ]),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+=== lib\screens\cyclone_guide_screen.dart ===
+import 'package:material_ui/material_ui.dart';
+import '../settings/app_settings.dart';
+import '../settings/strings.dart';
+
+/// Conseils gÃ©nÃ©raux (texte fixe, en franÃ§ais et en anglais). Ã€ faire relire et
+/// complÃ©ter avec les consignes officielles locales avant diffusion.
+class CycloneGuideScreen extends StatelessWidget {
+  const CycloneGuideScreen({super.key});
+
+  static const _fr = <String, List<String>>{
+    'Comprendre les niveaux de l\'application': [
+      'Vigilance vent : rafales prÃ©vues Ã  partir de 63 km/h.',
+      'TempÃªte violente : rafales Ã  partir de 89 km/h.',
+      'Risque cyclonique : rafales Ã  partir de 118 km/h.',
+      'Pluies : vigilance dÃ¨s 50 mm en 24 h, alerte dÃ¨s 100 mm.',
+      'Ces seuils sont indicatifs et calculÃ©s depuis les prÃ©visions : ils ne remplacent pas les avis officiels de la mÃ©tÃ©o nationale.',
+    ],
+    'Avant (saison cyclonique : environ novembre Ã  avril)': [
+      'Suivez les bulletins officiels et les consignes de votre commune.',
+      'Renforcez le toit, les portes et les fenÃªtres. Rentrez ou attachez les objets extÃ©rieurs.',
+      'PrÃ©parez de l\'eau potable, des aliments non pÃ©rissables, une lampe, des piles, une radio et vos mÃ©dicaments.',
+      'Chargez vos tÃ©lÃ©phones. Mettez vos papiers importants dans un sac Ã©tanche.',
+      'RepÃ©rez un abri solide et un chemin pour y aller, loin des zones inondables.',
+    ],
+    'Pendant': [
+      'Restez Ã  l\'intÃ©rieur, loin des fenÃªtres.',
+      'Ne sortez pas quand le vent semble se calmer : cela peut n\'Ãªtre qu\'une accalmie.',
+      'Ã‰vitez les cours d\'eau, les ponts et les zones inondÃ©es.',
+      'Ã‰coutez la radio pour les consignes officielles.',
+    ],
+    'AprÃ¨s': [
+      'Attendez l\'annonce officielle de fin d\'alerte avant de sortir.',
+      'MÃ©fiez-vous des fils Ã©lectriques tombÃ©s et des bÃ¢timents abÃ®mÃ©s.',
+      'L\'eau peut Ãªtre contaminÃ©e : faites-la bouillir ou traitez-la avant de la boire.',
+      'Aidez vos voisins et signalez les dÃ©gÃ¢ts aux autoritÃ©s.',
+    ],
+  };
+
+  static const _en = <String, List<String>>{
+    'Understanding the appâ€™s levels': [
+      'Wind watch: gusts forecast from 63 km/h.',
+      'Violent storm: gusts from 89 km/h.',
+      'Cyclone risk: gusts from 118 km/h.',
+      'Rain: watch from 50 mm in 24 hours, alert from 100 mm.',
+      'These thresholds are indicative and calculated from the forecast: they do not replace the official notices of the national weather service.',
+    ],
+    'Before (cyclone season: roughly November to April)': [
+      'Follow the official bulletins and your municipalityâ€™s instructions.',
+      'Reinforce the roof, doors and windows. Bring in or tie down outdoor objects.',
+      'Prepare drinking water, non-perishable food, a flashlight, batteries, a radio and your medicines.',
+      'Charge your phones. Put important papers in a waterproof bag.',
+      'Identify a solid shelter and the way to reach it, away from flood-prone areas.',
+    ],
+    'During': [
+      'Stay indoors, away from windows.',
+      'Do not go out when the wind seems to calm: it may only be a lull.',
+      'Avoid rivers, bridges and flooded areas.',
+      'Listen to the radio for official instructions.',
+    ],
+    'After': [
+      'Wait for the official end-of-alert announcement before going out.',
+      'Beware of fallen power lines and damaged buildings.',
+      'Water may be contaminated: boil or treat it before drinking.',
+      'Help your neighbours and report damage to the authorities.',
+    ],
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final sections = (AppSettings.I.lang == 'en' ? _en : _fr).entries.toList();
+    return Scaffold(
+      appBar: AppBar(title: Text(tr('guide'))),
+      body: ListView(children: [
+        for (var i = 0; i < sections.length; i++)
+          ExpansionTile(
+            initiallyExpanded: i == 0,
+            title: Text(sections[i].key),
+            childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            expandedCrossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final line in sections[i].value)
+                Padding(padding: const EdgeInsets.only(bottom: 8), child: Text('â€¢  $line')),
+            ],
+          ),
+      ]),
+    );
+  }
+}
+=== lib\screens\cyclone_map_screen.dart ===
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import '../services/cyclone_fcm_service.dart';
+
+class CycloneMapScreen extends StatefulWidget {
+  const CycloneMapScreen({super.key});
+
+  @override
+  State<CycloneMapScreen> createState() => _CycloneMapScreenState();
+}
+
+class _CycloneMapScreenState extends State<CycloneMapScreen> {
+  late Future<CycloneBulletin> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = CycloneFcmService.fetchActiveCyclone();
+  }
+
+  Color _alertColor(String level) {
+    switch (level.toLowerCase()) {
+      case 'red':
+        return Colors.red.shade700;
+      case 'orange':
+        return Colors.orange.shade800;
+      default:
+        return Colors.green.shade700;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final osmUrl = [
+      'https:/',
+      'tile.openstreetmap.org',
+      '{z}',
+      '{x}',
+      '{y}.png',
+    ].join('/');
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Suivi Cyclonique (GDACS)'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: () => setState(() {
+              _future = CycloneFcmService.fetchActiveCyclone();
+            }),
+          ),
+        ],
+      ),
+      body: FutureBuilder<CycloneBulletin>(
+        future: _future,
+        builder: (context, snap) {
+          if (snap.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final bulletin = snap.data ?? const CycloneBulletin(active: false);
+          final center = bulletin.active
+              ? LatLng(bulletin.lat, bulletin.lon)
+              : const LatLng(-18.8792, 47.5079); // Madagascar par dÃ©faut
+
+          return Column(
+            children: [
+              // Bandeau d'information
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                color: bulletin.active
+                    ? _alertColor(bulletin.alertLevel)
+                    : Colors.blueGrey.shade700,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      bulletin.active
+                          ? 'âš ï¸ ${bulletin.title} (Niveau : ${bulletin.alertLevel})'
+                          : 'Aucun cyclone actif signalÃ© prÃ¨s de Madagascar',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 15,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Source : GDACS / CMRS La RÃ©union. Consultez toujours les avis officiels de MÃ©tÃ©o Madagascar et du BNGRC.',
+                      style: TextStyle(color: Colors.white70, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              // Carte interactive
+              Expanded(
+                child: FlutterMap(
+                  options: MapOptions(
+                    initialCenter: center,
+                    initialZoom: bulletin.active ? 5.0 : 5.5,
+                  ),
+                  children: [
+                    TileLayer(
+                      urlTemplate: osmUrl,
+                      userAgentPackageName: 'com.example.meteo_assist',
+                    ),
+                    if (bulletin.active)
+                      MarkerLayer(
+                        markers: [
+                          Marker(
+                            point: center,
+                            width: 48,
+                            height: 48,
+                            child: Icon(
+                              Icons.cyclone,
+                              color: _alertColor(bulletin.alertLevel),
+                              size: 40,
+                            ),
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+=== lib\screens\home_screen.dart ===
+import 'dart:async';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:google_fonts/google_fonts.dart';
+import '../models/weather.dart';
+import '../services/notification_service.dart';
+import '../services/weather_service.dart';
+import '../settings/app_settings.dart';
+import '../settings/strings.dart';
+import '../theme.dart';
+import '../widgets/sun_arc.dart';
+import '../widgets/weather_effects.dart';
+import 'city_picker.dart';
+import 'settings_screen.dart';
+import 'cyclone_map_screen.dart';
+import '../services/update_service.dart';
+
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+  static const _rainBlue = Color(0xFF8CCBFF);
+  final _service = WeatherService();
+  final _s = AppSettings.I;
+  late City _city = _s.defaultCity;
+  bool _gps = false, _loading = true, _updating = false, _watchedPlanned = false;
+  Weather? _weather;
+  String? _error;
+  Timer? _timer, _planTimer;
+  int _every = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _s.addListener(_onSettings);
+    _startTimer();
+    _s.startupGps ? _locate() : _fetch();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      UpdateService.checkForUpdate(context);
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _s.removeListener(_onSettings);
+    _timer?.cancel();
+    _planTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refresh();
+  }
+
+  void _startTimer() {
+    _every = _s.refreshMinutes;
+    _timer?.cancel();
+    _timer = Timer.periodic(Duration(minutes: _every), (_) => _refresh());
+  }
+
+  void _onSettings() {
+    if (_s.refreshMinutes != _every) _startTimer();
+    // les rÃ©glages de notification ont pu changer : on reprogramme (sans rÃ©seau)
+    _planTimer?.cancel();
+    _planTimer = Timer(const Duration(seconds: 1), () => rescheduleFromCache());
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _refresh() => _gps ? _locate(silent: true) : _fetch();
+
+  Future<void> _locate({bool silent = false}) async {
+    if (!silent) setState(() => _loading = true);
+    try {
+      final c = await _service.currentCity();
+      _gps = true;
+      _city = c;
+    } catch (e) {
+      if (!silent) {
+        _gps = false;
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(e is String ? e : tr('gps_fail'))));
+        }
+      }
+    }
+    await _fetch();
+  }
+
+  Future<void> _fetch() async {
+    if (mounted) setState(() => _updating = true);
+    try {
+      await _fetchInner();
+    } finally {
+      if (mounted) setState(() => _updating = false);
+    }
+  }
+
+  Future<void> _fetchInner() async {
+    // Affiche tout de suite les prÃ©visions enregistrÃ©es, puis met Ã  jour.
+    if (_weather == null) {
+      final cw = await _service.cached(_city);
+      if (cw != null && mounted) {
+        setState(() {
+          _weather = cw;
+          _loading = false;
+        });
+      }
+    }
+    try {
+      final w = await _service.forecast(_city);
+      saveLastCity(_city);
+      planMain(_city, w); // notifications programmÃ©es : elles partent mÃªme application fermÃ©e
+      if (!_watchedPlanned) {
+        _watchedPlanned = true;
+        refreshWatchedSchedules();
+      }
+      if (!mounted) return;
+      setState(() {
+        _weather = w;
+        _error = null;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _error = tr('no_data');
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _goTo(City c) async {
+    setState(() {
+      _gps = false;
+      _city = c;
+      _weather = null;
+      _loading = true;
+    });
+    await _fetch();
+  }
+
+  Future<void> _pick({bool focus = false}) async {
+    final r = await showModalBottomSheet<Object>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => CityPicker(autofocus: focus));
+    if (r == 'gps') {
+      await _locate();
+    } else if (r is City) {
+      await _goTo(r);
+    }
+  }
+
+  Color _levelColor(Level l) => switch (l) {
+    Level.ok => Palette.ok,
+    Level.vigilance => Palette.alerte,
+    Level.alerte => Palette.danger,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final w = _weather;
+    final sky = w == null ? skyColors(3, true) : skyColors(w.code, w.isDay);
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 600),
+      decoration: BoxDecoration(
+          gradient: LinearGradient(
+              begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: sky)),
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          systemOverlayStyle: SystemUiOverlayStyle.light,
+          title: InkWell(
+            onTap: () => _pick(),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(_gps ? Icons.my_location : Icons.location_on, size: 20),
+              const SizedBox(width: 6),
+              Flexible(child: Text(_city.name, overflow: TextOverflow.ellipsis)),
+              const Icon(Icons.arrow_drop_down),
+            ]),
+          ),
+          actions: [
+            IconButton(
+                tooltip: tr('search'),
+                icon: const Icon(Icons.search),
+                onPressed: () => _pick(focus: true)),
+            IconButton(
+                tooltip: tr('settings'),
+                icon: const Icon(Icons.settings_outlined),
+                onPressed: () => Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => const SettingsScreen()))),
+            IconButton(
+                tooltip: 'Suivi cyclonique',
+                icon: const Icon(Icons.cyclone),
+                onPressed: () => Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => const CycloneMapScreen()))),
+          ],
+        ),
+        body: _loading && w == null
+            ? const Center(child: CircularProgressIndicator())
+            : w == null
+            ? Center(
+          child: Padding(
+            padding: const EdgeInsets.all(32),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Icon(Icons.cloud_off, size: 56),
+              const SizedBox(height: 16),
+              Text(_error ?? tr('no_data'), textAlign: TextAlign.center),
+              const SizedBox(height: 16),
+              FilledButton(onPressed: _refresh, child: Text(tr('retry'))),
+            ]),
+          ),
+        )
+            : Stack(children: [
+          Positioned.fill(child: RainOverlay(code: w.effectCode)),
+          RefreshIndicator(onRefresh: _refresh, child: _content(w)),
+        ]),
+      ),
+    );
+  }
+
+  Widget _card(Widget child) => Container(
+    width: double.infinity,
+    margin: const EdgeInsets.only(top: 16),
+    padding: const EdgeInsets.all(16),
+    decoration: BoxDecoration(
+        color: Colors.black.withAlpha(60), borderRadius: BorderRadius.circular(16)),
+    child: child,
+  );
+
+  Widget _banner(Color color, String title, String text) => Container(
+    width: double.infinity,
+    margin: const EdgeInsets.only(top: 12),
+    padding: const EdgeInsets.all(14),
+    decoration: BoxDecoration(
+        color: Colors.black.withAlpha(90),
+        border: Border(left: BorderSide(color: color, width: 5))),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      if (title.isNotEmpty)
+        Text(title,
+            style: Theme.of(context)
+                .textTheme
+                .titleMedium
+                ?.copyWith(color: color, fontWeight: FontWeight.w700)),
+      Text(text, style: Theme.of(context).textTheme.bodyLarge),
+    ]),
+  );
+
+  Widget _content(Weather w) {
+    final t = Theme.of(context).textTheme;
+    final adv = w.advice;
+    final hz = w.hazard;
+    final hours = w.hours.take(24).toList();
+    final d0 = w.days.first;
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+      children: [
+        if (_updating)
+          const Padding(padding: EdgeInsets.only(bottom: 8), child: LinearProgressIndicator(minHeight: 2)),
+        if (_s.watched.isNotEmpty)
+          SizedBox(
+            height: 44,
+            child: ListView(scrollDirection: Axis.horizontal, children: [
+              for (final c in _s.watched)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ActionChip(label: Text(c.name), onPressed: () => _goTo(c)),
+                ),
+            ]),
+          ),
+        if (w.cachedAt != null && !_updating)
+          _banner(
+              Palette.alerte,
+              '',
+              tr('offline_banner', {
+                'd': '${w.cachedAt!.day.toString().padLeft(2, '0')}/${w.cachedAt!.month.toString().padLeft(2, '0')}',
+                't': _s.hm(w.cachedAt!),
+              })),
+        if (_error != null)
+          Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(_error!, style: const TextStyle(color: Palette.alerte))),
+        Row(children: [
+          Text(_s.t(w.temp),
+              style: GoogleFonts.bricolageGrotesque(
+                  fontSize: 88, fontWeight: FontWeight.w700, height: 1)),
+          const Spacer(),
+          SunHalo(active: w.showSun, child: Icon(w.icon, size: 64)),
+        ]),
+        if (_city.parent.isNotEmpty)
+          Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(_city.parent, style: t.bodyMedium)),
+        const SizedBox(height: 8),
+        Text(w.label, style: t.titleLarge),
+        Text(
+            '${tr('feels')} ${_s.t(w.feels)} Â· ${tr('max')} ${_s.t(d0.tMax)} Â· ${tr('min')} ${_s.t(d0.tMin)}',
+            style: t.bodyLarge),
+        if (hz != null) _banner(_levelColor(hz.level), hz.title, hz.text),
+        if (adv.level != Level.ok || hz == null)
+          _banner(_levelColor(adv.level), '', adv.text),
+        _card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(tr('hours_title'), style: t.titleMedium),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 128,
+            child: ListView(scrollDirection: Axis.horizontal, children: [
+              for (var i = 0; i < hours.length; i++)
+                SizedBox(
+                  width: 62,
+                  child: Column(children: [
+                    Text(i == 0 ? tr('now') : _s.hourLabel(hours[i].time),
+                        style: t.bodySmall),
+                    const SizedBox(height: 8),
+                    Icon(Weather.iconFor(hours[i].code,
+                        hours[i].time.hour >= 6 && hours[i].time.hour < 18)),
+                    const SizedBox(height: 8),
+                    Text(_s.t(hours[i].temp), style: t.titleSmall),
+                    Text(hours[i].rainProb > 0 ? '${hours[i].rainProb} %' : '',
+                        style: t.bodySmall?.copyWith(color: _rainBlue)),
+                    Text(hours[i].rainMm >= 0.2 ? _s.rainAmt(hours[i].rainMm) : '',
+                        style: t.bodySmall?.copyWith(color: _rainBlue, fontSize: 10)),
+                  ]),
+                ),
+            ]),
+          ),
+        ])),
+        _card(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(tr('days_title'), style: t.titleMedium),
+          const SizedBox(height: 8),
+          for (var i = 0; i < w.days.length; i++)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(children: [
+                SizedBox(
+                    width: 92,
+                    child: Text(i == 0 ? tr('today') : tr('d${w.days[i].date.weekday}'),
+                        style: t.bodyLarge)),
+                Icon(Weather.iconFor(w.days[i].code), size: 22),
+                const SizedBox(width: 8),
+                Expanded(
+                    child: Text('${w.days[i].rainProb} %',
+                        style: t.bodyMedium?.copyWith(color: _rainBlue))),
+                Text(_s.t(w.days[i].tMin),
+                    style: t.bodyLarge?.copyWith(color: Colors.white70)),
+                const SizedBox(width: 14),
+                Text(_s.t(w.days[i].tMax), style: t.titleSmall),
+              ]),
+            ),
+        ])),
+        _card(GridView.count(
+          crossAxisCount: 2,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          childAspectRatio: 2.2,
+          children: [
+            _tile(Icons.water_drop_outlined, tr('precip'), _s.rainAmt(d0.rain)),
+            _tile(Icons.opacity, tr('humidity'), '${w.humidity.round()} %'),
+            _tile(Icons.air, tr('wind'),
+                '${_s.wind(w.wind)} ${w.windDirLabel} (${tr('gusts')} ${_s.wind(w.gust)})'),
+            _tile(Icons.wb_sunny_outlined, tr('uv'), '${w.uv.round()} Â· ${w.uvLabel}'),
+            _tile(Icons.speed, tr('pressure'), _s.pressure(w.pressure)),
+            _tile(Icons.visibility_outlined, tr('visibility'),
+                '${w.visibilityKm.toStringAsFixed(w.visibilityKm < 10 ? 1 : 0)} km'),
+          ],
+        )),
+        _card(SunArcCard(sunrise: w.sunrise, sunset: w.sunset, fmt: _s.hm)),
+        const SizedBox(height: 16),
+        Center(
+            child: Text(
+                '${tr('updated')} ${_s.hm(w.updated)} Â· ${tr('source')}\n${tr('disclaimer')}',
+                textAlign: TextAlign.center,
+                style: t.bodySmall)),
+      ],
+    );
+  }
+
+  Widget _tile(IconData icon, String label, String value) {
+    final t = Theme.of(context).textTheme;
+    return Row(children: [
+      Icon(icon, size: 26, color: Colors.white70),
+      const SizedBox(width: 10),
+      Expanded(
+        child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label, style: t.bodySmall),
+              Text(value, style: t.titleSmall, maxLines: 2, overflow: TextOverflow.ellipsis),
+            ]),
+      ),
+    ]);
+  }
+}
+=== lib\screens\settings_screen.dart ===
+import 'package:material_ui/material_ui.dart';
+import '../models/weather.dart';
+import '../services/notification_service.dart';
+import '../settings/app_settings.dart';
+import '../settings/strings.dart';
+import 'city_picker.dart';
+import 'cyclone_guide_screen.dart';
+import 'watched_screen.dart';
+
+class SettingsScreen extends StatelessWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: AppSettings.I,
+    builder: (context, _) => _page(context),
+  );
+
+  Widget _section(BuildContext c, String title) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 24, 16, 4),
+    child: Text(title,
+        style: Theme.of(c)
+            .textTheme
+            .titleSmall
+            ?.copyWith(color: Theme.of(c).colorScheme.primary)),
+  );
+
+  Widget _seg(String label, String value, Map<String, String> options,
+      void Function(String) onChange) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(label),
+        const SizedBox(height: 8),
+        SegmentedButton<String>(
+          showSelectedIcon: false,
+          segments: [
+            for (final e in options.entries)
+              ButtonSegment(value: e.key, label: Text(e.value)),
+          ],
+          selected: {value},
+          onSelectionChanged: (v) => onChange(v.first),
+        ),
+      ]),
+    );
+  }
+
+  Future<bool> _confirm(BuildContext c, String msg) async =>
+      await showDialog<bool>(
+        context: c,
+        builder: (ctx) => AlertDialog(
+          content: Text(msg),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('confirm'))),
+          ],
+        ),
+      ) ??
+          false;
+
+  /// Demande l'autorisation puis envoie une notification de confirmation.
+  Future<void> _enableNotifications(BuildContext c) async {
+    final m = ScaffoldMessenger.of(c);
+    try {
+      if (!await ensureNotificationPermission()) {
+        m.showSnackBar(SnackBar(content: Text(tr('n_denied'))));
+        return;
+      }
+      await showInfo(tr('n_on_t'), tr('n_on'));
+    } catch (e) {
+      m.showSnackBar(SnackBar(content: Text(tr('n_fail', {'e': e}))));
+    }
+  }
+
+  Widget _page(BuildContext context) {
+    final s = AppSettings.I;
+    final on = s.notifEnabled;
+    String two(int n) => n.toString().padLeft(2, '0');
+
+    return Scaffold(
+      appBar: AppBar(title: Text(tr('set_title'))),
+      body: ListView(children: [
+        // ---- 1. UnitÃ©s ----
+        _section(context, tr('sec_units')),
+        _seg(tr('u_temp'), s.tempUnit, {'c': 'Â°C', 'f': 'Â°F'},
+                (v) => s.update(() => s.tempUnit = v)),
+        _seg(tr('u_wind'), s.windUnit, {'kmh': 'km/h', 'ms': 'm/s', 'kn': tr('u_kn')},
+                (v) => s.update(() => s.windUnit = v)),
+        _seg(tr('u_pressure'), s.pressureUnit, {'hpa': 'hPa', 'mmhg': 'mmHg'},
+                (v) => s.update(() => s.pressureUnit = v)),
+        _seg(tr('u_rain'), s.rainUnit, {'mm': 'mm', 'in': 'in'},
+                (v) => s.update(() => s.rainUnit = v)),
+        _seg(tr('u_time'), s.hour24 ? '24' : '12', {'24': '24 h', '12': '12 h'},
+                (v) => s.update(() => s.hour24 = v == '24')),
+
+        // ---- 2. Notifications ----
+        _section(context, tr('sec_notif')),
+        SwitchListTile(
+          title: Text(tr('n_enable')),
+          value: on,
+          onChanged: (v) async {
+            await s.update(() => s.notifEnabled = v);
+            if (v && context.mounted) await _enableNotifications(context);
+          },
+        ),
+        SwitchListTile(
+          title: Text(tr('n_morning_sw')),
+          value: s.morning,
+          onChanged: on ? (v) => s.update(() => s.morning = v) : null,
+        ),
+        ListTile(
+          enabled: on && s.morning,
+          title: Text(tr('n_morning_time')),
+          trailing: Text('${two(s.morningHour)}:${two(s.morningMinute)}'),
+          onTap: () async {
+            final t = await showTimePicker(
+                context: context,
+                initialTime: TimeOfDay(hour: s.morningHour, minute: s.morningMinute));
+            if (t != null) {
+              s.update(() {
+                s.morningHour = t.hour;
+                s.morningMinute = t.minute;
+              });
+            }
+          },
+        ),
+        SwitchListTile(
+          title: Text(tr('n_alert_rain')),
+          value: s.alertRain,
+          onChanged: on ? (v) => s.update(() => s.alertRain = v) : null,
+        ),
+        SwitchListTile(
+          title: Text(tr('n_alert_storm')),
+          value: s.alertStorm,
+          onChanged: on ? (v) => s.update(() => s.alertStorm = v) : null,
+        ),
+        SwitchListTile(
+          title: Text(tr('n_alert_wind')),
+          value: s.alertWind,
+          onChanged: on ? (v) => s.update(() => s.alertWind = v) : null,
+        ),
+        SwitchListTile(
+          title: Text(tr('n_alert_cyc')),
+          value: s.alertCyclone,
+          onChanged: on ? (v) => s.update(() => s.alertCyclone = v) : null,
+        ),
+        SwitchListTile(
+          title: Text(tr('n_quiet')),
+          subtitle: Text(tr('n_quiet_sub')),
+          value: s.quiet,
+          onChanged: on ? (v) => s.update(() => s.quiet = v) : null,
+        ),
+
+        // ---- 3. Localisation ----
+        _section(context, tr('sec_loc')),
+        SwitchListTile(
+          title: Text(tr('l_gps')),
+          value: s.startupGps,
+          onChanged: (v) => s.update(() => s.startupGps = v),
+        ),
+        ListTile(
+          title: Text(tr('l_default')),
+          subtitle: Text(s.defaultCity.name),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () async {
+            final r = await showModalBottomSheet<Object>(
+                context: context,
+                isScrollControlled: true,
+                builder: (_) => const CityPicker(allowGps: false));
+            if (r is City) s.update(() => s.defaultCity = r);
+          },
+        ),
+        _seg(tr('l_refresh'), '${s.refreshMinutes}',
+            {'15': '15 min', '30': '30 min', '60': '1 h'}, (v) async {
+              await s.update(() => s.refreshMinutes = int.parse(v));
+              try {
+                await rescheduleBackground();
+              } catch (_) {}
+            }),
+        ListTile(
+          title: Text(tr('l_watched')),
+          subtitle: Text(tr('l_watched_sub', {'n': s.watched.length})),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.push(
+              context, MaterialPageRoute(builder: (_) => const WatchedScreen())),
+        ),
+
+        // ---- 5. Affichage ----
+        _section(context, tr('sec_display')),
+        _seg(tr('lang'), s.lang, {'fr': 'FranÃ§ais', 'en': 'English', 'mg': 'Malagasy'},
+                (v) => s.update(() => s.lang = v)),
+        _seg(tr('text_size'), '${s.textScale}',
+            {'0.9': 'S', '1.0': 'M', '1.15': 'L', '1.3': 'XL'},
+                (v) => s.update(() => s.textScale = double.parse(v))),
+        _section(context, tr('sec_help')),
+        ListTile(
+          leading: const Icon(Icons.cyclone),
+          title: Text(tr('guide')),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.push(
+              context, MaterialPageRoute(builder: (_) => const CycloneGuideScreen())),
+        ),
+
+        // ---- 6. DonnÃ©es ----
+        _section(context, tr('sec_data')),
+        ListTile(
+          leading: const Icon(Icons.privacy_tip_outlined),
+          title: Text(tr('privacy')),
+          onTap: () => showDialog(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: Text(tr('privacy')),
+              content: Text(tr('privacy_text')),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))
+              ],
+            ),
+          ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.restart_alt),
+          title: Text(tr('reset')),
+          onTap: () async {
+            if (await _confirm(context, tr('reset_confirm'))) await s.reset();
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.delete_outline),
+          title: Text(tr('clear_data')),
+          onTap: () async {
+            if (await _confirm(context, tr('clear_confirm'))) await s.clearAll();
+          },
+        ),
+
+        // ---- 4. Ã€ propos ----
+        _section(context, tr('about')),
+        ListTile(
+          leading: const Icon(Icons.info_outline),
+          title: Text(tr('about')),
+          subtitle: const Text('MÃ©tÃ©o Assist Â· 1.0.2'),
+          onTap: () => showDialog(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('MÃ©tÃ©o Assist'),
+              content: Text('Version 1.0.2\n\n${tr('about_text')}'),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 32),
+      ]),
+    );
+  }
+}
+=== lib\screens\watched_screen.dart ===
+import 'package:material_ui/material_ui.dart';
+import '../models/weather.dart';
+import '../settings/app_settings.dart';
+import '../settings/strings.dart';
+import 'city_picker.dart';
+
+class WatchedScreen extends StatelessWidget {
+  const WatchedScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: AppSettings.I,
+    builder: (context, _) {
+      final s = AppSettings.I;
+      return Scaffold(
+        appBar: AppBar(title: Text(tr('watched_title'))),
+        body: ListView(children: [
+          Padding(
+              padding: const EdgeInsets.all(16), child: Text(tr('watched_info'))),
+          if (s.watched.isEmpty)
+            Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(tr('watched_empty'))),
+          for (final c in s.watched)
+            ListTile(
+              leading: const Icon(Icons.location_on_outlined),
+              title: Text(c.name),
+              subtitle: c.parent.isEmpty ? null : Text(c.parent),
+              trailing: IconButton(
+                icon: const Icon(Icons.delete_outline),
+                onPressed: () => s.update(() => s.watched = s.watched
+                    .where((x) => !(x.name == c.name && x.lat == c.lat))
+                    .toList()),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: FilledButton.icon(
+              icon: const Icon(Icons.add_location_alt_outlined),
+              label: Text(tr('watched_add')),
+              onPressed: () async {
+                if (s.watched.length >= 5) {
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(tr('watched_max'))));
+                  return;
+                }
+                final r = await showModalBottomSheet<Object>(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (_) => const CityPicker(allowGps: false));
+                if (r is City &&
+                    !s.watched.any((x) => x.name == r.name && x.lat == r.lat)) {
+                  s.update(() => s.watched = [...s.watched, r]);
+                }
+              },
+            ),
+          ),
+        ]),
+      );
+    },
+  );
+}
+=== lib\screens\welcome_screen.dart ===
+import 'package:material_ui/material_ui.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../settings/strings.dart';
+import '../theme.dart';
+import 'home_screen.dart';
+
+/// PrÃ©sentation en 3 pages, affichÃ©e une seule fois, Ã  la premiÃ¨re ouverture.
+class WelcomeScreen extends StatefulWidget {
+  const WelcomeScreen({super.key});
+  @override
+  State<WelcomeScreen> createState() => _WelcomeScreenState();
+}
+
+class _WelcomeScreenState extends State<WelcomeScreen> {
+  final _ctrl = PageController();
+  int _page = 0;
+  bool _left = false;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _finish() async {
+    if (_left) return;
+    _left = true;
+    final p = await SharedPreferences.getInstance();
+    await p.setBool('intro_seen', true);
+    if (!mounted) return;
+    Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const HomeScreen()));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = <(Widget, String, String)>[
+      (
+      Image.asset('assets/logo.png',
+          width: 112, height: 112,
+          errorBuilder: (_, __, ___) => const Icon(Icons.wb_sunny, size: 80)),
+      tr('intro1_t'),
+      tr('intro1')
+      ),
+      (const Icon(Icons.notifications_active, size: 80), tr('intro2_t'), tr('intro2')),
+      (const Icon(Icons.cloud_off, size: 80), tr('intro3_t'), tr('intro3')),
+    ];
+    return Scaffold(
+      body: Container(
+        decoration: BoxDecoration(
+            gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: skyColors(0, true))),
+        child: SafeArea(
+          child: Column(children: [
+            Expanded(
+              child: PageView(
+                controller: _ctrl,
+                onPageChanged: (i) => setState(() => _page = i),
+                children: [
+                  for (final p in pages)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 32),
+                      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                        p.$1,
+                        const SizedBox(height: 24),
+                        Text(p.$2,
+                            textAlign: TextAlign.center,
+                            style: GoogleFonts.bricolageGrotesque(fontSize: 34, fontWeight: FontWeight.w700)),
+                        const SizedBox(height: 12),
+                        Text(p.$3, textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodyLarge),
+                      ]),
+                    ),
+                ],
+              ),
+            ),
+            Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              for (var i = 0; i < pages.length; i++)
+                Container(
+                  margin: const EdgeInsets.all(4),
+                  width: i == _page ? 20 : 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                      color: i == _page ? Colors.white : Colors.white54,
+                      borderRadius: BorderRadius.circular(4)),
+                ),
+            ]),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(children: [
+                TextButton(onPressed: _finish, child: Text(tr('skip'))),
+                const Spacer(),
+                FilledButton(
+                  onPressed: () => _page == pages.length - 1
+                      ? _finish()
+                      : _ctrl.nextPage(duration: const Duration(milliseconds: 300), curve: Curves.easeOut),
+                  child: Text(_page == pages.length - 1 ? tr('start') : tr('next')),
+                ),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+=== lib\services\cache_service.dart ===
+import 'dart:convert';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../models/weather.dart';
+
+class CachedForecast {
+  final Map<String, dynamic> data;
+  final DateTime at;
+  const CachedForecast(this.data, this.at);
+}
+
+/// Enregistre sur le tÃ©lÃ©phone les prÃ©visions des 3 prochains jours
+/// pour les 6 derniers lieux consultÃ©s, afin de les lire sans internet.
+class WeatherCache {
+  static const _max = 6;
+
+  static Map<String, dynamic> _trim(Map<String, dynamic> raw) {
+    Map<String, dynamic> cut(dynamic m, int n) => <String, dynamic>{
+      for (final e in (m as Map).entries)
+        e.key as String: e.value is List ? (e.value as List).take(n).toList() : e.value,
+    };
+    final out = Map<String, dynamic>.from(raw);
+    out['hourly'] = cut(raw['hourly'], 72); // 3 jours x 24 h
+    out['daily'] = cut(raw['daily'], 3);
+    return out;
+  }
+
+  static Map<String, dynamic> _all(SharedPreferences p) {
+    try {
+      return Map<String, dynamic>.from(jsonDecode(p.getString('wcache') ?? '{}'));
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<void> save(City c, Map<String, dynamic> raw) async {
+    final p = await SharedPreferences.getInstance();
+    final all = _all(p);
+    all['${c.lat.toStringAsFixed(2)},${c.lon.toStringAsFixed(2)}'] = {
+      'lat': c.lat,
+      'lon': c.lon,
+      'at': DateTime.now().toIso8601String(),
+      'data': _trim(raw),
+    };
+    while (all.length > _max) {
+      final oldest = all.entries
+          .reduce((a, b) =>
+      (a.value['at'] as String).compareTo(b.value['at'] as String) <= 0 ? a : b)
+          .key;
+      all.remove(oldest);
+    }
+    await p.setString('wcache', jsonEncode(all));
+  }
+
+  /// Retrouve le lieu enregistrÃ© le plus proche (moins de 10 km environ),
+  /// pour tolÃ©rer les petites variations de position GPS.
+  static Future<CachedForecast?> load(City c) async {
+    final p = await SharedPreferences.getInstance();
+    Map<String, dynamic>? best;
+    var bd = 0.01; // (0,1 degrÃ©) au carrÃ©
+    for (final v in _all(p).values) {
+      final dx = (v['lat'] as num).toDouble() - c.lat;
+      final dy = (v['lon'] as num).toDouble() - c.lon;
+      final d = dx * dx + dy * dy;
+      if (d < bd) {
+        bd = d;
+        best = Map<String, dynamic>.from(v);
+      }
+    }
+    if (best == null) return null;
+    return CachedForecast(
+        Map<String, dynamic>.from(best['data']), DateTime.parse(best['at']));
+  }
+}
+=== lib\services\cyclone_fcm_service.dart ===
+import 'dart:async';
+import 'dart:convert';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:http/http.dart' as http;
+import 'notification_service.dart';
+
+@pragma('vm:entry-point')
+Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  await Firebase.initializeApp();
+}
+
+class CycloneBulletin {
+  final bool active;
+  final String id;
+  final String title;
+  final String name;
+  final String alertLevel;
+  final double lat;
+  final double lon;
+  final String updatedAt;
+
+  const CycloneBulletin({
+    required this.active,
+    this.id = '',
+    this.title = '',
+    this.name = '',
+    this.alertLevel = 'Green',
+    this.lat = -18.9,
+    this.lon = 47.5,
+    this.updatedAt = '',
+  });
+
+  factory CycloneBulletin.fromJson(Map<String, dynamic> j) => CycloneBulletin(
+    active: j['active'] == true,
+    id: (j['id'] ?? '').toString(),
+    title: (j['title'] ?? '').toString(),
+    name: (j['name'] ?? '').toString(),
+    alertLevel: (j['alertLevel'] ?? 'Green').toString(),
+    lat: (j['lat'] as num?)?.toDouble() ?? -18.9,
+    lon: (j['lon'] as num?)?.toDouble() ?? 47.5,
+    updatedAt: (j['updatedAt'] ?? '').toString(),
+  );
+}
+
+class CycloneFcmService {
+  static String get workerBaseUrl => [
+    'https:/',
+    'meteo-relais.mada-meteo.workers.dev',
+  ].join('/');
+
+  static Future<void> initFcm() async {
+    await Firebase.initializeApp();
+    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+
+    final messaging = FirebaseMessaging.instance;
+    await messaging.requestPermission(alert: true, badge: true, sound: true);
+    // Sans await : Firebase met l'abonnement en file d'attente si le tÃ©lÃ©phone est hors ligne
+    unawaited(messaging.subscribeToTopic('cyclone_madagascar'));
+
+    // Affichage en banniÃ¨re quand l'application est ouverte
+    FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+      final notif = message.notification;
+      if (notif != null) {
+        showInfo(notif.title ?? 'Bulletin Cyclonique', notif.body ?? '');
+      }
+    });
+  }
+
+  static Future<CycloneBulletin> fetchActiveCyclone() async {
+    try {
+      final r = await http
+          .get(Uri.parse('$workerBaseUrl/cyclone'))
+          .timeout(const Duration(seconds: 10));
+      if (r.statusCode == 200) {
+        return CycloneBulletin.fromJson(jsonDecode(r.body));
+      }
+    } catch (_) {}
+    return const CycloneBulletin(active: false);
+  }
+}
+=== lib\services\notification_service.dart ===
+import 'dart:convert';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:timezone/timezone.dart' as tz;
+import 'package:workmanager/workmanager.dart';
+import '../models/weather.dart';
+import '../settings/app_settings.dart';
+import '../settings/strings.dart';
+import 'weather_service.dart';
+
+final _plugin = FlutterLocalNotificationsPlugin();
+
+Future<void> _initPlugin() async {
+  try {
+    await _plugin.initialize(
+        settings: const InitializationSettings(
+            android: AndroidInitializationSettings('@drawable/ic_stat_meteo')));
+  } catch (_) {
+    // IcÃ´ne de notification absente : on prend l'icÃ´ne de l'application.
+    await _plugin.initialize(
+        settings: const InitializationSettings(
+            android: AndroidInitializationSettings('@mipmap/ic_launcher')));
+  }
+}
+
+NotificationDetails _details(String body, {bool urgent = false}) => NotificationDetails(
+  android: AndroidNotificationDetails(
+    urgent ? 'meteo_alertes' : 'meteo_info',
+    urgent ? 'Alertes mÃ©tÃ©o' : 'MÃ©tÃ©o du jour',
+    channelDescription: 'Notifications mÃ©tÃ©o',
+    importance: urgent ? Importance.max : Importance.high,
+    priority: Priority.high,
+    styleInformation: BigTextStyleInformation(body),
+  ),
+);
+
+Future<void> _show(int id, String title, String body, {bool urgent = false}) =>
+    _plugin.show(
+        id: id, title: title, body: body, notificationDetails: _details(body, urgent: urgent));
+
+/// Notification immÃ©diate (utilisÃ©e pour confirmer l'activation).
+Future<void> showInfo(String title, String body) async {
+  await _initPlugin();
+  await _show(1, title, body);
+}
+
+/// Demande l'autorisation d'afficher des notifications (Android 13 et plus).
+Future<bool> ensureNotificationPermission() async {
+  final a = _plugin
+      .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+  return await a?.requestNotificationsPermission() ?? true;
+}
+
+Future<void> _register() {
+  final m = AppSettings.I.refreshMinutes < 15 ? 15 : AppSettings.I.refreshMinutes;
+  return Workmanager().registerPeriodicTask(
+    'meteo-check',
+    'meteoCheck',
+    frequency: Duration(minutes: m),
+    constraints: Constraints(networkType: NetworkType.connected),
+  );
+}
+
+/// Ã€ appeler quand la frÃ©quence change dans les paramÃ¨tres.
+Future<void> rescheduleBackground() async {
+  await Workmanager().cancelByUniqueName('meteo-check');
+  await _register();
+}
+
+/// Ã€ appeler au dÃ©marrage : permission + actualisation en arriÃ¨re-plan.
+Future<void> setupNotifications() async {
+  await _initPlugin();
+  await ensureNotificationPermission();
+  await Workmanager().initialize(callbackDispatcher);
+  await _register();
+}
+
+/// MÃ©morise le dernier lieu affichÃ© : c'est le lieu principal des notifications.
+Future<void> saveLastCity(City c) async {
+  final p = await SharedPreferences.getInstance();
+  await p.setString('last_city', jsonEncode(c.toJson()));
+}
+
+// ---------------------------------------------------------------------------
+// Notifications programmÃ©es Ã  l'avance : l'alarme du systÃ¨me les affiche Ã 
+// l'heure prÃ©vue, mÃªme si l'application est fermÃ©e.
+// NumÃ©ros : lieu principal 1001 Ã  1013 ; lieux surveillÃ©s 3000 + 100 x rang.
+// ---------------------------------------------------------------------------
+
+tz.TZDateTime _tz(DateTime local) {
+  final u = local.toUtc();
+  return tz.TZDateTime.utc(u.year, u.month, u.day, u.hour, u.minute, u.second);
+}
+
+String _fmt(DateTime d) =>
+    '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')} '
+        '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+
+Future<void> _at(int id, DateTime when, String title, String body, List<String> log,
+    {bool urgent = false}) async {
+  await _plugin.zonedSchedule(
+    id: id,
+    title: title,
+    body: body,
+    scheduledDate: _tz(when),
+    notificationDetails: _details(body, urgent: urgent),
+    androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+  );
+  log.add('${_fmt(when)} : $title');
+}
+
+Future<void> _cancelPlace(int base) async {
+  for (final k in [1, 2, 3, 11, 12, 13]) {
+    await _plugin.cancel(id: base + k);
+  }
+}
+
+Future<void> _planPlace(AppSettings s, SharedPreferences p, List<String> log, City city,
+    Weather w, int base, {required bool main}) async {
+  await _cancelPlace(base);
+  if (!s.notifEnabled) return;
+  final now = DateTime.now();
+  final tag = main ? '' : ' Â· ${city.name}';
+
+  // RÃ©sumÃ© du matin : programmÃ© pour chacun des 3 prochains jours (lieu principal)
+  if (main && s.morning) {
+    for (var i = 0; i < 3 && i < w.days.length; i++) {
+      final d = w.days[i];
+      final when = DateTime(d.date.year, d.date.month, d.date.day, s.morningHour, s.morningMinute);
+      if (when.isBefore(now.add(const Duration(minutes: 1)))) continue;
+      await _at(
+        base + 1 + i,
+        when,
+        tr('n_morning_t', {'city': city.name}),
+        tr('n_morning_day', {
+          'label': Weather.dayLabel(d),
+          'min': s.t(d.tMin),
+          'max': s.t(d.tMax),
+          'prob': d.rainProb,
+        }),
+        log,
+      );
+    }
+  }
+
+  // Ã‰vÃ©nement prÃ©vu : on prÃ©vient 45 minutes avant, une seule fois par Ã©vÃ©nement.
+  Future<void> event(int id, DateTime at, String title, String body,
+      {bool urgent = false, String? stamp}) async {
+    if (at.isBefore(now.add(const Duration(minutes: 5)))) return;
+    final key = 'sched_$id';
+    final st = stamp ?? at.toIso8601String();
+    var when = at.subtract(const Duration(minutes: 45));
+    if (when.isBefore(now.add(const Duration(minutes: 1)))) {
+      if (p.getString(key) == st) return; // dÃ©jÃ  annoncÃ©
+      when = now.add(const Duration(minutes: 1));
+    }
+    if (!urgent && s.quiet && (when.hour >= 21 || when.hour < 6)) return; // heures calmes
+    await p.setString(key, st);
+    await _at(id, when, title, body, log, urgent: urgent);
+  }
+
+  final next48 = w.hours.take(48);
+  if (s.alertRain) {
+    final r = next48.where((h) => h.rainProb >= 60).firstOrNull;
+    if (r != null) {
+      await event(base + 11, r.time, tr('n_rain_t', {'city': city.name}),
+          tr('n_rain', {'p': r.rainProb, 'when': tr('around', {'h': r.time.hour})}));
+    }
+  }
+  if (s.alertStorm) {
+    final st = next48.where((h) => h.stormy).firstOrNull;
+    if (st != null) {
+      await event(base + 12, st.time, tr('n_storm_t', {'city': city.name}),
+          tr('n_storm', {'when': tr('around', {'h': st.time.hour})}),
+          urgent: true);
+    }
+  }
+  final hz = w.hazard;
+  if (hz != null) {
+    final allowed = switch (hz.kind) {
+      'rain' => s.alertRain,
+      'wind' => s.alertWind,
+      _ => s.alertCyclone,
+    };
+    if (allowed) {
+      final at = hz.when ?? now.add(const Duration(minutes: 10));
+      final body = hz.when != null
+          ? tr('n_hz_soon', {'what': hz.title, 'h': hz.when!.hour})
+          : hz.text;
+      final stamp = hz.when?.toIso8601String() ?? '${now.year}-${now.month}-${now.day}|${hz.title}';
+      await event(base + 13, at, '${hz.title}$tag', body,
+          urgent: hz.level == Level.alerte, stamp: stamp);
+    }
+  }
+}
+
+Future<Weather?> _forecastFor(City c, bool useNetwork) async {
+  final svc = WeatherService();
+  if (useNetwork) {
+    try {
+      return await svc.forecast(c, allowCache: false);
+    } catch (_) {}
+  }
+  return svc.cached(c);
+}
+
+/// Reprogramme toutes les notifications (lieu principal et lieux surveillÃ©s).
+/// [reload] : Ã  utiliser seulement en arriÃ¨re-plan (autre processus).
+Future<void> refreshSchedules(
+    {bool useNetwork = true, bool watchedOnly = false, bool reload = false}) async {
+  final s = AppSettings.I;
+  if (reload) await s.load(reload: true);
+  await _initPlugin();
+  final p = await SharedPreferences.getInstance();
+  final log = <String>[];
+
+  if (!s.notifEnabled) {
+    await _cancelPlace(1000);
+    for (var k = 0; k < 5; k++) {
+      await _cancelPlace(3000 + 100 * k);
+    }
+    await p.setString('sched_log', 'Notifications dÃ©sactivÃ©es');
+    return;
+  }
+
+  City? mainCity;
+  final raw = p.getString('last_city');
+  if (raw != null) mainCity = City.fromJson(jsonDecode(raw));
+
+  if (!watchedOnly && mainCity != null) {
+    final w = await _forecastFor(mainCity, useNetwork);
+    if (w != null) await _planPlace(s, p, log, mainCity, w, 1000, main: true);
+  }
+  for (var k = 0; k < 5; k++) {
+    final base = 3000 + 100 * k;
+    if (k >= s.watched.length) {
+      await _cancelPlace(base);
+      continue;
+    }
+    final c = s.watched[k];
+    if (mainCity != null && c.name == mainCity.name && c.lat == mainCity.lat) {
+      await _cancelPlace(base);
+      continue;
+    }
+    final w = await _forecastFor(c, useNetwork);
+    if (w != null) await _planPlace(s, p, log, c, w, base, main: false);
+  }
+  if (!watchedOnly) await p.setString('sched_log', log.join('\n'));
+}
+
+/// AprÃ¨s une mise Ã  jour rÃ©ussie du lieu affichÃ©.
+Future<void> planMain(City c, Weather w) async {
+  try {
+    final p = await SharedPreferences.getInstance();
+    await _initPlugin();
+    final log = <String>[];
+    await _planPlace(AppSettings.I, p, log, c, w, 1000, main: true);
+    await p.setString('sched_log', log.join('\n'));
+  } catch (_) {}
+}
+
+Future<void> refreshWatchedSchedules() async {
+  try {
+    await refreshSchedules(watchedOnly: true);
+  } catch (_) {}
+}
+
+/// Quand un rÃ©glage change : on reprogramme avec les prÃ©visions dÃ©jÃ  enregistrÃ©es.
+Future<void> rescheduleFromCache() async {
+  try {
+    await refreshSchedules(useNetwork: false);
+  } catch (_) {}
+}
+
+@pragma('vm:entry-point')
+void callbackDispatcher() {
+  Workmanager().executeTask((task, input) async {
+    try {
+      await refreshSchedules(reload: true);
+    } catch (_) {}
+    return true;
+  });
+}
+=== lib\services\update_service.dart ===
+import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:http/http.dart' as http;
+import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'cyclone_fcm_service.dart';
+
+class UpdateService {
+  // NumÃ©ro de version actuel de l'application (Ã  incrÃ©menter Ã  chaque nouvelle release)
+  static const String currentVersion = '1.0.2';
+
+  static Future<void> checkForUpdate(BuildContext context) async {
+    // La mise Ã  jour APK ne concerne que l'application mobile Android
+    if (kIsWeb) return;
+
+    try {
+      final url = '${CycloneFcmService.workerBaseUrl}/version';
+      final resp = await http
+          .get(Uri.parse(url))
+          .timeout(const Duration(seconds: 6));
+
+      if (resp.statusCode != 200) return;
+
+      final data = jsonDecode(resp.body) as Map<String, dynamic>;
+      final latestVersion = (data['version'] ?? '').toString().trim();
+      final notes = (data['nouveautes'] ?? 'AmÃ©liorations et corrections.').toString();
+      final mandatory = data['obligatoire'] == true;
+
+      if (latestVersion.isNotEmpty && _isNewer(latestVersion, currentVersion)) {
+        if (!context.mounted) return;
+        _showUpdateDialog(context, latestVersion, notes, mandatory);
+      }
+    } catch (_) {
+      // Hors ligne ou dÃ©lai dÃ©passÃ© : on ignore silencieusement sans gÃªner l'utilisateur
+    }
+  }
+
+  /// Compare deux versions au format X.Y.Z (ex: 1.0.2 > 1.0.1)
+  static bool _isNewer(String remote, String local) {
+    final rParts = remote.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+    final lParts = local.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+    for (int i = 0; i < 3; i++) {
+      final r = i < rParts.length ? rParts[i] : 0;
+      final l = i < lParts.length ? lParts[i] : 0;
+      if (r > l) return true;
+      if (r < l) return false;
+    }
+    return false;
+  }
+
+  static void _showUpdateDialog(
+      BuildContext context,
+      String version,
+      String notes,
+      bool mandatory,
+      ) {
+    showDialog(
+      context: context,
+      barrierDismissible: !mandatory,
+      builder: (ctx) => PopScope(
+        canPop: !mandatory,
+        child: AlertDialog(
+          title: Text('ðŸš€ Mise Ã  jour disponible (v$version)'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Une nouvelle version de MÃ©tÃ©o Assist est prÃªte :',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Text(notes),
+            ],
+          ),
+          actions: [
+            if (!mandatory)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Plus tard'),
+              ),
+            FilledButton.icon(
+              icon: const Icon(Icons.download),
+              label: const Text('TÃ©lÃ©charger'),
+              onPressed: () async {
+                // Ouvre directement ta page web de tÃ©lÃ©chargement Cloudflare
+                final pageUri = Uri.parse(CycloneFcmService.workerBaseUrl);
+                await launchUrl(pageUri, mode: LaunchMode.externalApplication);
+                if (!mandatory && ctx.mounted) {
+                  Navigator.pop(ctx);
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+=== lib\services\weather_service.dart ===
+import 'dart:convert';
+import 'package:geolocator/geolocator.dart';
+import 'package:http/http.dart' as http;
+import '../data/cities.dart';
+import '../models/weather.dart';
+import '../settings/strings.dart';
+import 'cache_service.dart';
+
+class WeatherService {
+  static const _timeout = Duration(seconds: 12);
+
+  Future<List<City>> searchCity(String query) async {
+    final uri = Uri.https('geocoding-api.open-meteo.com', '/v1/search',
+        {'name': query, 'count': '8', 'language': 'fr'});
+    final r = await http.get(uri).timeout(_timeout);
+    if (r.statusCode != 200) throw Exception('Recherche impossible');
+    final j = jsonDecode(r.body);
+    return ((j['results'] ?? []) as List).map((e) => City.fromGeo(e)).toList();
+  }
+
+  /// PrÃ©visions en ligne. Sans connexion, renvoie les prÃ©visions enregistrÃ©es
+  /// (Weather.cachedAt non nul). L'arriÃ¨re-plan passe allowCache: false.
+  Future<Weather> forecast(City c, {bool allowCache = true}) async {
+    final uri = Uri.https('api.open-meteo.com', '/v1/forecast', {
+      'latitude': '${c.lat}',
+      'longitude': '${c.lon}',
+      'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,'
+          'precipitation,weather_code,wind_speed_10m,wind_direction_10m,'
+          'wind_gusts_10m,surface_pressure,is_day,cloud_cover',
+      'hourly': 'temperature_2m,precipitation_probability,weather_code,visibility,'
+          'wind_gusts_10m,precipitation,cape,cloud_cover',
+      'daily': 'weather_code,temperature_2m_max,temperature_2m_min,'
+          'precipitation_sum,precipitation_probability_max,uv_index_max,'
+          'sunrise,sunset',
+      'timezone': 'auto',
+      'forecast_days': '7',
+    });
+    try {
+      final r = await http.get(uri).timeout(_timeout);
+      if (r.statusCode != 200) throw Exception('PrÃ©visions indisponibles');
+      final raw = jsonDecode(r.body) as Map<String, dynamic>;
+      final w = Weather.fromJson(raw);
+      WeatherCache.save(c, raw); // enregistrement sans attendre
+      return w;
+    } catch (_) {
+      if (allowCache) {
+        final cw = await cached(c);
+        if (cw != null) return cw;
+      }
+      rethrow;
+    }
+  }
+
+  /// PrÃ©visions enregistrÃ©es pour ce lieu, ou null.
+  Future<Weather?> cached(City c) async {
+    final e = await WeatherCache.load(c);
+    if (e == null) return null;
+    try {
+      return Weather.fromJson(e.data, cachedAt: e.at);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Position GPS du tÃ©lÃ©phone, convertie en nom de lieu.
+  /// LÃ¨ve un message (String) lisible si la position est impossible.
+  Future<City> currentCity() async {
+    if (!await Geolocator.isLocationServiceEnabled()) {
+      throw tr('gps_off');
+    }
+    var perm = await Geolocator.checkPermission();
+    if (perm == LocationPermission.denied) {
+      perm = await Geolocator.requestPermission();
+    }
+    if (perm == LocationPermission.denied ||
+        perm == LocationPermission.deniedForever) {
+      throw tr('gps_denied');
+    }
+    final p = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.medium, timeLimit: Duration(seconds: 15)));
+
+    var name = 'Ma position';
+    var parent = '';
+    try {
+      final uri = Uri.https('api.bigdatacloud.net', '/data/reverse-geocode-client', {
+        'latitude': '${p.latitude}',
+        'longitude': '${p.longitude}',
+        'localityLanguage': 'fr',
+      });
+      final r = await http.get(uri).timeout(const Duration(seconds: 8));
+      final j = jsonDecode(r.body);
+      final loc = (j['locality'] ?? '') as String;
+      final city = (j['city'] ?? '') as String;
+      if (loc.isNotEmpty) {
+        name = loc;
+      } else if (city.isNotEmpty) {
+        name = city;
+      }
+    } catch (_) {}
+
+    // Sans internet : on prend le lieu connu le plus proche (moins de 28 km).
+    if (name == 'Ma position') {
+      City? best;
+      var bd = 0.0;
+      for (final k in kCities) {
+        final dx = k.lat - p.latitude, dy = k.lon - p.longitude;
+        final d = dx * dx + dy * dy;
+        if (best == null || d < bd) {
+          best = k;
+          bd = d;
+        }
+      }
+      if (best != null && bd < 0.0625) {
+        name = best.name;
+        parent = best.parent;
+      }
+    }
+    return City(name, '', p.latitude, p.longitude, parent);
+  }
+}
+=== lib\settings\app_settings.dart ===
+import 'dart:convert';
+import 'dart:ui' show PlatformDispatcher;
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../models/weather.dart';
+import 'strings.dart';
+
+/// RÃ©glages de l'application (enregistrÃ©s sur le tÃ©lÃ©phone).
+/// L'arriÃ¨re-plan tourne dans un autre "isolate" : il recharge les mÃªmes
+/// rÃ©glages depuis SharedPreferences.
+class AppSettings extends ChangeNotifier {
+  static final AppSettings I = AppSettings();
+
+  String tempUnit = 'c', windUnit = 'kmh', pressureUnit = 'hpa', rainUnit = 'mm', lang = 'fr';
+  bool hour24 = true,
+      notifEnabled = true,
+      morning = true,
+      alertRain = true,
+      alertStorm = true,
+      alertWind = true,
+      alertCyclone = true,
+      quiet = true,
+      startupGps = true;
+  int morningHour = 6, morningMinute = 30, refreshMinutes = 15;
+  double textScale = 1.0;
+  City defaultCity = const City('Antananarivo', 'Madagascar', -18.9137, 47.5361);
+  List<City> watched = [];
+
+  Map<String, dynamic> toJson() => {
+    'tempUnit': tempUnit,
+    'windUnit': windUnit,
+    'pressureUnit': pressureUnit,
+    'rainUnit': rainUnit,
+    'lang': lang,
+    'hour24': hour24,
+    'notifEnabled': notifEnabled,
+    'morning': morning,
+    'alertRain': alertRain,
+    'alertStorm': alertStorm,
+    'alertWind': alertWind,
+    'alertCyclone': alertCyclone,
+    'quiet': quiet,
+    'startupGps': startupGps,
+    'morningHour': morningHour,
+    'morningMinute': morningMinute,
+    'refreshMinutes': refreshMinutes,
+    'textScale': textScale,
+    'defaultCity': defaultCity.toJson(),
+    'watched': watched.map((c) => c.toJson()).toList(),
+  };
+
+  void _apply(Map<String, dynamic> j) {
+    tempUnit = j['tempUnit'] ?? tempUnit;
+    windUnit = j['windUnit'] ?? windUnit;
+    pressureUnit = j['pressureUnit'] ?? pressureUnit;
+    rainUnit = j['rainUnit'] ?? rainUnit;
+    lang = j['lang'] ?? lang;
+    hour24 = j['hour24'] ?? hour24;
+    notifEnabled = j['notifEnabled'] ?? notifEnabled;
+    morning = j['morning'] ?? morning;
+    alertRain = j['alertRain'] ?? alertRain;
+    alertStorm = j['alertStorm'] ?? alertStorm;
+    alertWind = j['alertWind'] ?? alertWind;
+    alertCyclone = j['alertCyclone'] ?? alertCyclone;
+    quiet = j['quiet'] ?? quiet;
+    startupGps = j['startupGps'] ?? startupGps;
+    morningHour = j['morningHour'] ?? morningHour;
+    morningMinute = j['morningMinute'] ?? morningMinute;
+    refreshMinutes = j['refreshMinutes'] ?? refreshMinutes;
+    textScale = (j['textScale'] as num?)?.toDouble() ?? textScale;
+    final d = j['defaultCity'];
+    if (d is Map) defaultCity = City.fromJson(Map<String, dynamic>.from(d));
+    final w = j['watched'];
+    if (w is List) {
+      watched = w.map((e) => City.fromJson(Map<String, dynamic>.from(e))).toList();
+    }
+  }
+
+  Future<void> load({bool reload = false}) async {
+    final p = await SharedPreferences.getInstance();
+    if (reload) await p.reload();
+    final raw = p.getString('settings');
+    if (raw != null) {
+      try {
+        _apply(jsonDecode(raw));
+      } catch (_) {}
+    } else {
+      // premiÃ¨re ouverture : langue du tÃ©lÃ©phone si l'application la propose
+      final l = PlatformDispatcher.instance.locale.languageCode;
+      if (l == 'en' || l == 'mg') lang = l;
+    }
+    notifyListeners();
+  }
+
+  /// Applique un changement, prÃ©vient l'interface et l'enregistre.
+  Future<void> update(void Function() change) async {
+    change();
+    notifyListeners();
+    final p = await SharedPreferences.getInstance();
+    await p.setString('settings', jsonEncode(toJson()));
+  }
+
+  /// Remet les rÃ©glages par dÃ©faut (garde les lieux surveillÃ©s).
+  Future<void> reset() => update(() {
+    final w = watched;
+    _apply(AppSettings().toJson());
+    watched = w;
+  });
+
+  /// Efface tout : rÃ©glages, lieux surveillÃ©s, dernier lieu.
+  Future<void> clearAll() async {
+    final p = await SharedPreferences.getInstance();
+    await p.clear();
+    _apply(AppSettings().toJson());
+    watched = [];
+    notifyListeners();
+  }
+
+  // ---- Formatage selon les unitÃ©s choisies ----
+  String get tUnit => tempUnit == 'f' ? 'Â°F' : 'Â°C';
+
+  String t(double c) => '${(tempUnit == 'f' ? c * 9 / 5 + 32 : c).round()}Â°';
+
+  String wind(double kmh) => switch (windUnit) {
+    'ms' => '${(kmh / 3.6).round()} m/s',
+    'kn' => '${(kmh / 1.852).round()} ${tr('u_kn')}',
+    _ => '${kmh.round()} km/h',
+  };
+
+  String pressure(double hpa) =>
+      pressureUnit == 'mmhg' ? '${(hpa * 0.750062).round()} mmHg' : '${hpa.round()} hPa';
+
+  String rainAmt(double mm) => rainUnit == 'in'
+      ? '${(mm / 25.4).toStringAsFixed(2)} in'
+      : '${mm.toStringAsFixed(mm < 10 ? 1 : 0)} mm';
+
+  String hm(DateTime d) {
+    final m = d.minute.toString().padLeft(2, '0');
+    if (hour24) return '${d.hour.toString().padLeft(2, '0')}:$m';
+    final h = d.hour % 12 == 0 ? 12 : d.hour % 12;
+    return '$h:$m ${d.hour < 12 ? 'AM' : 'PM'}';
+  }
+
+  String hourLabel(DateTime d) {
+    if (hour24) return '${d.hour} h';
+    final h = d.hour % 12 == 0 ? 12 : d.hour % 12;
+    return '$h ${d.hour < 12 ? 'AM' : 'PM'}';
+  }
+}
+=== lib\settings\strings.dart ===
+import 'app_settings.dart';
+
+/// Texte traduit (franÃ§ais, anglais, malgache). Si une clÃ© manque dans une langue,
+/// le franÃ§ais est utilisÃ©.
+String tr(String key, [Map<String, Object> p = const {}]) {
+  final lang = AppSettings.I.lang;
+  final table = lang == 'mg' ? _mg : lang == 'en' ? _en : null;
+  var s = table?[key] ?? _fr[key] ?? key;
+  p.forEach((k, v) => s = s.replaceAll('{$k}', '$v'));
+  return s;
+}
+
+const _fr = <String, String>{
+  // Ã‰cran principal
+  'now': 'Maint.',
+  'today': "Aujourd'hui",
+  'hours_title': 'Prochaines heures',
+  'days_title': 'PrÃ©visions sur 7 jours',
+  'feels': 'Ressenti',
+  'max': 'Max',
+  'min': 'Min',
+  'humidity': 'HumiditÃ©',
+  'wind': 'Vent',
+  'gusts': 'rafales',
+  'uv': 'Indice UV',
+  'pressure': 'Pression',
+  'visibility': 'VisibilitÃ©',
+  'sunrise': 'Lever du soleil',
+  'sunset': 'Coucher du soleil',
+  'precip': 'PrÃ©cipitations',
+  'retry': 'RÃ©essayer',
+  'updated': 'Mis Ã  jour Ã ',
+  'source': 'Source : Open-Meteo',
+  'disclaimer':
+  "Les alertes vent et pluie sont calculÃ©es depuis les prÃ©visions : consultez aussi les avis officiels de la mÃ©tÃ©o nationale.",
+  'unavailable': 'MÃ©tÃ©o indisponible.',
+  'update_fail': 'Impossible de mettre Ã  jour. VÃ©rifiez la connexion.',
+  'search': 'Rechercher',
+  'search_hint': 'Rechercher une ville',
+  'my_position': 'Ma position',
+  'other_results': 'Autres rÃ©sultats',
+  'search_world': 'Chercher Â« {q} Â» partout',
+  'gps_off': 'Activez la localisation du tÃ©lÃ©phone.',
+  'gps_denied': 'Autorisation de localisation refusÃ©e.',
+  'gps_fail': 'Position indisponible.',
+  'settings': 'ParamÃ¨tres',
+  // Conditions
+  // Ciel : vocabulaire des grandes applications mÃ©tÃ©o et des normes (NWS, OMM)
+  'c_sunny': 'EnsoleillÃ©',
+  'c_clear_night': 'Ciel dÃ©gagÃ©',
+  'c_mostly_sunny': 'GÃ©nÃ©ralement ensoleillÃ©',
+  'c_mostly_clear_night': 'Majoritairement dÃ©gagÃ©',
+  'c_partly': 'Partiellement nuageux',
+  'c_mostly_cloudy': 'GÃ©nÃ©ralement nuageux',
+  'c_cloudy': 'Nuageux',
+  'c_chance_showers': 'Risque dâ€™averses',
+  'c_probable_showers': 'Averses probables',
+  'c_scattered_showers': 'Averses Ã©parses',
+  'c_showers_l': 'Faibles averses',
+  'c_showers': 'Averses',
+  'c_showers_h': 'Fortes averses',
+  'c_rain_l': 'Pluie faible',
+  'c_rain_lm': 'Pluie faible Ã  modÃ©rÃ©e',
+  'c_rain': 'Pluie',
+  'c_rain_mh': 'Pluie modÃ©rÃ©e Ã  forte',
+  'c_rain_h': 'Forte pluie',
+  'c_thunder_chance': 'Risque dâ€™orages',
+  'c_thunder_scattered': 'Orages Ã©pars',
+  'c_thunder_isolated': 'Orages isolÃ©s',
+  'c_thundershower': 'Averse orageuse',
+  'c_thunder_rain_l': 'Pluie orageuse faible',
+  'c_thunder': 'Orage',
+  'c_thunder_h': 'Orage violent',
+  'c_windy': 'Venteux',
+  'c_wind_rain': 'Vent fort et pluie',
+  'c_fog': 'Brouillard',
+  'c_mist': 'Brume',
+  'c_snow': 'Neige',
+  'uv_low': 'Faible',
+  'uv_mod': 'ModÃ©rÃ©',
+  'uv_high': 'Ã‰levÃ©',
+  'uv_vhigh': 'TrÃ¨s Ã©levÃ©',
+  'uv_ext': 'ExtrÃªme',
+  // Jours
+  'd1': 'lun.', 'd2': 'mar.', 'd3': 'mer.', 'd4': 'jeu.', 'd5': 'ven.', 'd6': 'sam.', 'd7': 'dim.',
+  'dl1': 'lundi', 'dl2': 'mardi', 'dl3': 'mercredi', 'dl4': 'jeudi', 'dl5': 'vendredi', 'dl6': 'samedi', 'dl7': 'dimanche',
+  'today_lc': "aujourd'hui",
+  'tomorrow_lc': 'demain',
+  'around': 'vers {h} h',
+  // Conseils et risques
+  'adv_storm': "Orage ou vent fort : restez Ã  l'abri et Ã©vitez les dÃ©placements inutiles.",
+  'adv_rain': 'Fortes pluies probables : prenez un impermÃ©able et mÃ©fiez-vous des routes inondÃ©es.',
+  'adv_heat': 'Forte chaleur : buvez rÃ©guliÃ¨rement et Ã©vitez le soleil entre 11 h et 15 h.',
+  'adv_uv': 'Indice UV Ã©levÃ© : protÃ©gez-vous du soleil en milieu de journÃ©e.',
+  'adv_ok': 'Conditions calmes : bonne journÃ©e pour sortir.',
+  'hz_cyc_t': 'Risque cyclonique',
+  'hz_cyc':
+  "Rafales jusqu'Ã  {g} prÃ©vues {when}. Suivez les bulletins officiels de la mÃ©tÃ©o nationale et mettez-vous Ã  l'abri.",
+  'hz_storm_t': 'TempÃªte violente',
+  'hz_storm': "Rafales jusqu'Ã  {g} prÃ©vues {when}. Ã‰vitez de sortir et sÃ©curisez les objets extÃ©rieurs.",
+  'hz_wind_t': 'Vent fort, tempÃªte possible',
+  'hz_wind': "Rafales jusqu'Ã  {g} prÃ©vues {when}.",
+  'hz_torr_t': 'Pluies torrentielles',
+  'hz_torr': "Environ {r} attendus en 24 h. Risque d'inondation : Ã©vitez les zones basses.",
+  'hz_rain_t': 'Fortes pluies',
+  'hz_rain': 'Environ {r} attendus en 24 h. Routes glissantes ou inondÃ©es possibles.',
+  // Notifications
+  'n_on_t': 'Notifications activÃ©es',
+  'n_on': "Vous recevrez la mÃ©tÃ©o chaque matin, et une alerte en cas de pluie, d'orage, de tempÃªte ou de cyclone.",
+  'n_morning_t': 'Bonjour, mÃ©tÃ©o Ã  {city}',
+  'n_morning': '{label}, {temp} (min {min} / max {max}). Risque de pluie : {prob} %. {advice}{extra}',
+  'n_rain_t': 'Pluie prÃ©vue Ã  {city}',
+  'n_rain': "Risque de pluie de {p} % {when}. Prenez un impermÃ©able.",
+  'n_storm_t': 'Orage prÃ©vu Ã  {city}',
+  'n_storm': "Orage attendu {when}. Mettez-vous Ã  l'abri.",
+  // ParamÃ¨tres
+  'welcome_tag': 'La mÃ©tÃ©o de votre quartier, partout Ã  Madagascar.',
+  'intro1_t': 'Bienvenue',
+  'intro1': "MÃ©tÃ©o Assist vous donne les prÃ©visions de votre ville, de votre quartier ou de votre village, selon l'endroit oÃ¹ vous Ãªtes.",
+  'intro2_t': 'Des alertes utiles',
+  'intro2': "Recevez la mÃ©tÃ©o chaque matin, et une alerte en cas de pluie, d'orage, de tempÃªte ou de cyclone.",
+  'intro3_t': 'MÃªme sans internet',
+  'intro3': "Quand vous Ãªtes connectÃ©, l'application enregistre les prÃ©visions des 3 prochains jours. Vous pouvez les consulter sans connexion.",
+  'next': 'Suivant',
+  'start': 'Commencer',
+  'skip': 'Passer',
+  'offline_banner': 'Hors connexion : prÃ©visions enregistrÃ©es le {d} Ã  {t}.',
+  'no_data': "Pas de connexion et aucune prÃ©vision enregistrÃ©e. Connectez-vous une fois : les prÃ©visions des 3 prochains jours seront ensuite disponibles sans internet.",
+  'hz_burst_t': 'Pluie intense',
+  'hz_burst2_t': 'Pluie trÃ¨s intense',
+  'hz_burst': 'Environ {r} attendus en une heure {when}. Risque de ruissellement et dâ€™inondation locale.',
+  'n_morning_day': '{label}, min {min} / max {max}. Risque de pluie : {prob} %.',
+  'n_hz_soon': 'Risque : {what}, vers {h} h. Ouvrez lâ€™application pour le dÃ©tail.',
+  'n_denied': 'Notifications bloquÃ©es : autorisez-les dans les paramÃ¨tres du tÃ©lÃ©phone (Applications, MÃ©tÃ©o Assist, Notifications).',
+  'n_fail': 'Notification impossible : {e}',
+  'sun_title': 'Lever et coucher du soleil',
+  'sun_left_set': 'Coucher dans {t}',
+  'sun_left_rise': 'Lever dans {t}',
+  'sun_night': 'Il fait nuit',
+  'set_title': 'ParamÃ¨tres',
+  'sec_units': 'UnitÃ©s',
+  'u_temp': 'TempÃ©rature',
+  'u_wind': 'Vitesse du vent',
+  'u_pressure': 'Pression',
+  'u_rain': 'PrÃ©cipitations',
+  'u_time': "Format de l'heure",
+  'u_kn': 'nds',
+  'sec_notif': 'Notifications',
+  'n_enable': 'Activer les notifications',
+  'n_morning_sw': 'RÃ©sumÃ© du matin',
+  'n_morning_time': 'Heure du rÃ©sumÃ©',
+  'n_alert_rain': 'Alerte pluie',
+  'n_alert_storm': 'Alerte orage',
+  'n_alert_wind': 'Alerte vent fort',
+  'n_alert_cyc': 'Alerte tempÃªte et cyclone',
+  'n_quiet': 'Heures calmes',
+  'n_quiet_sub': 'Pas de notification entre 21 h et 6 h, sauf les alertes graves',
+  'sec_loc': 'Localisation',
+  'l_gps': 'Utiliser ma position au dÃ©marrage',
+  'l_default': 'Ville par dÃ©faut',
+  'l_refresh': 'Actualisation automatique',
+  'l_watched': 'Lieux surveillÃ©s',
+  'l_watched_sub': '{n} lieu(x) surveillÃ©(s)',
+  'sec_display': 'Affichage',
+  'lang': 'Langue',
+  'text_size': 'Taille du texte',
+  'sec_help': 'Aide',
+  'guide': 'Guide cyclone',
+  'sec_data': 'DonnÃ©es et confidentialitÃ©',
+  'privacy': 'ConfidentialitÃ©',
+  'privacy_text':
+  "Cette application n'a ni serveur ni compte : elle ne vous demande aucune information personnelle.\n\nPour afficher la mÃ©tÃ©o, votre position (ou la ville choisie) est envoyÃ©e Ã  des services mÃ©tÃ©o en ligne, uniquement pour obtenir les prÃ©visions et le nom du lieu. Rien n'est enregistrÃ© par l'application sur un serveur.\n\nVos rÃ©glages, vos lieux surveillÃ©s et les prÃ©visions enregistrÃ©es restent sur votre tÃ©lÃ©phone.",
+  'clear_data': 'Effacer mes donnÃ©es',
+  'clear_confirm': 'Effacer les lieux surveillÃ©s, les rÃ©glages et les donnÃ©es locales ?',
+  'reset': 'RÃ©initialiser les paramÃ¨tres',
+  'reset_confirm': 'Remettre tous les rÃ©glages par dÃ©faut ? Vos lieux surveillÃ©s sont conservÃ©s.',
+  'about': 'Ã€ propos',
+  'about_text':
+  "MÃ©tÃ©o Assist est une application d'assistance mÃ©tÃ©o pour Madagascar : prÃ©visions par ville et par quartier, alertes pluie, orage, tempÃªte et cyclone.\n\nLes alertes sont calculÃ©es Ã  partir des prÃ©visions : ce ne sont pas des avis officiels.\n\nProjet acadÃ©mique.",
+  'cancel': 'Annuler',
+  'confirm': 'Confirmer',
+  'watched_title': 'Lieux surveillÃ©s',
+  'watched_info': "Vous recevez les alertes de ces lieux mÃªme si vous Ãªtes ailleurs (5 maximum).",
+  'watched_add': 'Ajouter un lieu',
+  'watched_empty': 'Aucun lieu surveillÃ©.',
+  'watched_max': 'Maximum 5 lieux.',
+};
+
+const _en = <String, String>{
+  'now': 'Now',
+  'today': 'Today',
+  'hours_title': 'Next hours',
+  'days_title': '7-day forecast',
+  'feels': 'Feels like',
+  'max': 'High',
+  'min': 'Low',
+  'humidity': 'Humidity',
+  'wind': 'Wind',
+  'gusts': 'gusts',
+  'uv': 'UV index',
+  'pressure': 'Pressure',
+  'visibility': 'Visibility',
+  'sunrise': 'Sunrise',
+  'sunset': 'Sunset',
+  'precip': 'Precipitation',
+  'retry': 'Try again',
+  'updated': 'Updated at',
+  'source': 'Source: Open-Meteo',
+  'disclaimer': 'Wind and rain alerts are calculated from the forecast: also check the official notices of the national weather service.',
+  'unavailable': 'Weather unavailable.',
+  'update_fail': 'Unable to update. Check your connection.',
+  'search': 'Search',
+  'search_hint': 'Search for a place',
+  'my_position': 'My location',
+  'other_results': 'Other results',
+  'search_world': 'Search â€œ{q}â€ worldwide',
+  'gps_off': 'Turn on the phoneâ€™s location.',
+  'gps_denied': 'Location permission denied.',
+  'gps_fail': 'Location unavailable.',
+  'settings': 'Settings',
+  'c_sunny': 'Sunny',
+  'c_clear_night': 'Clear',
+  'c_mostly_sunny': 'Mostly sunny',
+  'c_mostly_clear_night': 'Mostly clear',
+  'c_partly': 'Partly cloudy',
+  'c_mostly_cloudy': 'Mostly cloudy',
+  'c_cloudy': 'Cloudy',
+  'c_chance_showers': 'Chance of showers',
+  'c_probable_showers': 'Showers likely',
+  'c_scattered_showers': 'Scattered showers',
+  'c_showers_l': 'Light showers',
+  'c_showers': 'Showers',
+  'c_showers_h': 'Heavy showers',
+  'c_rain_l': 'Light rain',
+  'c_rain_lm': 'Light to moderate rain',
+  'c_rain': 'Rain',
+  'c_rain_mh': 'Moderate to heavy rain',
+  'c_rain_h': 'Heavy rain',
+  'c_thunder_chance': 'Chance of thunderstorms',
+  'c_thunder_scattered': 'Scattered thunderstorms',
+  'c_thunder_isolated': 'Isolated thunderstorms',
+  'c_thundershower': 'Thundershower',
+  'c_thunder_rain_l': 'Light thunderstorm rain',
+  'c_thunder': 'Thunderstorm',
+  'c_thunder_h': 'Severe thunderstorm',
+  'c_windy': 'Windy',
+  'c_wind_rain': 'Wind and rain',
+  'c_fog': 'Fog',
+  'c_mist': 'Mist',
+  'c_snow': 'Snow',
+  'uv_low': 'Low',
+  'uv_mod': 'Moderate',
+  'uv_high': 'High',
+  'uv_vhigh': 'Very high',
+  'uv_ext': 'Extreme',
+  'd1': 'Mon', 'd2': 'Tue', 'd3': 'Wed', 'd4': 'Thu', 'd5': 'Fri', 'd6': 'Sat', 'd7': 'Sun',
+  'dl1': 'Monday', 'dl2': 'Tuesday', 'dl3': 'Wednesday', 'dl4': 'Thursday', 'dl5': 'Friday', 'dl6': 'Saturday', 'dl7': 'Sunday',
+  'today_lc': 'today',
+  'tomorrow_lc': 'tomorrow',
+  'around': 'around {h}:00',
+  'adv_storm': 'Thunderstorm or strong wind: stay indoors and avoid unnecessary trips.',
+  'adv_rain': 'Heavy rain likely: take a raincoat and beware of flooded roads.',
+  'adv_heat': 'Very hot: drink regularly and avoid the sun between 11 am and 3 pm.',
+  'adv_uv': 'High UV index: protect yourself from the sun around midday.',
+  'adv_ok': 'Calm conditions: a good day to go out.',
+  'hz_cyc_t': 'Cyclone risk',
+  'hz_cyc': 'Gusts up to {g} expected {when}. Follow the official bulletins of the national weather service and take shelter.',
+  'hz_storm_t': 'Violent storm',
+  'hz_storm': 'Gusts up to {g} expected {when}. Avoid going out and secure outdoor objects.',
+  'hz_wind_t': 'Strong wind, storm possible',
+  'hz_wind': 'Gusts up to {g} expected {when}.',
+  'hz_torr_t': 'Torrential rain',
+  'hz_torr': 'About {r} expected in 24 hours. Flood risk: avoid low-lying areas.',
+  'hz_rain_t': 'Heavy rain',
+  'hz_rain': 'About {r} expected in 24 hours. Roads may be slippery or flooded.',
+  'hz_burst_t': 'Intense rain',
+  'hz_burst2_t': 'Very intense rain',
+  'hz_burst': 'About {r} expected within one hour {when}. Risk of runoff and local flooding.',
+  'n_on_t': 'Notifications on',
+  'n_on': 'You will receive the weather every morning, and an alert for rain, thunderstorm, storm or cyclone.',
+  'n_morning_t': 'Good morning, weather in {city}',
+  'n_morning': '{label}, {temp} (low {min} / high {max}). Chance of rain: {prob} %. {advice}{extra}',
+  'n_morning_day': '{label}, low {min} / high {max}. Chance of rain: {prob} %.',
+  'n_hz_soon': 'Risk: {what}, around {h}:00. Open the app for details.',
+  'n_rain_t': 'Rain expected in {city}',
+  'n_rain': '{p} % chance of rain {when}. Take a raincoat.',
+  'n_storm_t': 'Thunderstorm expected in {city}',
+  'n_storm': 'Thunderstorm expected {when}. Take shelter.',
+  'n_denied': 'Notifications are blocked: allow them in the phone settings (Apps, MÃ©tÃ©o Assist, Notifications).',
+  'n_fail': 'Notification failed: {e}',
+  'sun_title': 'Sunrise and sunset',
+  'sun_left_set': 'Sunset in {t}',
+  'sun_left_rise': 'Sunrise in {t}',
+  'sun_night': 'It is night',
+  'welcome_tag': 'The weather of your neighbourhood, anywhere in Madagascar.',
+  'intro1_t': 'Welcome',
+  'intro1': 'MÃ©tÃ©o Assist gives you the forecast for your city, neighbourhood or village, wherever you are.',
+  'intro2_t': 'Useful alerts',
+  'intro2': 'Get the weather every morning, and an alert for rain, thunderstorm, storm or cyclone.',
+  'intro3_t': 'Even without internet',
+  'intro3': 'When you are connected, the app saves the forecast for the next 3 days. You can read it without a connection.',
+  'next': 'Next',
+  'start': 'Get started',
+  'skip': 'Skip',
+  'offline_banner': 'Offline: forecast saved on {d} at {t}.',
+  'no_data': 'No connection and no saved forecast. Connect once: the forecast for the next 3 days will then be available without internet.',
+  'set_title': 'Settings',
+  'sec_units': 'Units',
+  'u_temp': 'Temperature',
+  'u_wind': 'Wind speed',
+  'u_time': 'Time format',
+  'u_kn': 'kn',
+  'u_pressure': 'Pressure',
+  'u_rain': 'Precipitation',
+  'sec_notif': 'Notifications',
+  'n_enable': 'Enable notifications',
+  'n_morning_sw': 'Morning summary',
+  'n_morning_time': 'Summary time',
+  'n_alert_rain': 'Rain alert',
+  'n_alert_storm': 'Thunderstorm alert',
+  'n_alert_wind': 'Strong wind alert',
+  'n_alert_cyc': 'Storm and cyclone alert',
+  'n_quiet': 'Quiet hours',
+  'n_quiet_sub': 'No notifications between 9 pm and 6 am, except severe alerts',
+  'sec_loc': 'Location',
+  'l_gps': 'Use my location at startup',
+  'l_default': 'Default city',
+  'l_refresh': 'Automatic refresh',
+  'l_watched': 'Watched places',
+  'l_watched_sub': '{n} watched place(s)',
+  'sec_display': 'Display',
+  'lang': 'Language',
+  'text_size': 'Text size',
+  'sec_help': 'Help',
+  'guide': 'Cyclone guide',
+  'sec_data': 'Data and privacy',
+  'privacy': 'Privacy',
+  'privacy_text': 'This app has no server and no account: it asks for no personal information.\n\nTo show the weather, your position (or the chosen city) is sent to online weather services, only to get the forecast and the place name. Nothing is stored by the app on a server.\n\nYour settings, watched places and saved forecasts stay on your phone.',
+  'clear_data': 'Erase my data',
+  'clear_confirm': 'Erase watched places, settings and local data?',
+  'reset': 'Reset settings',
+  'reset_confirm': 'Restore all settings to default? Your watched places are kept.',
+  'about': 'About',
+  'about_text': 'MÃ©tÃ©o Assist is a weather assistance app for Madagascar: forecasts by city and neighbourhood, and rain, thunderstorm, storm and cyclone alerts.\n\nAlerts are calculated from the forecast: they are not official notices.\n\nAcademic project.',
+  'cancel': 'Cancel',
+  'confirm': 'Confirm',
+  'watched_title': 'Watched places',
+  'watched_info': 'You receive alerts for these places even when you are elsewhere (5 maximum).',
+  'watched_add': 'Add a place',
+  'watched_empty': 'No watched place.',
+  'watched_max': 'Maximum 5 places.',
+};
+
+// Malgache : vos traductions. Les lignes Â« Ã  valider Â» sont de nouvelles propositions.
+const _mg = <String, String>{
+  // Ã‰cran principal
+  'now': 'Ankehitriny',
+  'today': 'Anio',
+  'hours_title': 'Ora manaraka',
+  'days_title': 'Vinavina mandritra ny 7 andro',
+  'feels': 'Tsapa ho',
+  'max': 'Ambony indrindra',
+  'min': 'Ambany indrindra',
+  'humidity': 'Hamandoana',
+  'wind': 'Rivotra',
+  'gusts': 'tafiodrivotra',
+  'uv': 'Tarana-masoandro (UV)',
+  'pressure': 'Tsindrin-drivotra',
+  'visibility': 'Fahitana lavitra',
+  'sunrise': 'Fiposahanâ€™ny masoandro',
+  'sunset': 'Filentehanâ€™ny masoandro',
+  'precip': 'Rotsakâ€™orana',
+  'retry': 'Andramo indray',
+  'updated': 'Nohavaozina taminâ€™ny',
+  'source': 'Loharano : Open-Meteo',
+  'disclaimer': 'Ny fampitandremana momba ny rivotra sy ny orana dia kajiana avy aminâ€™ny vinavina : araho ihany koa ny filazana ofisialy avy aminâ€™ny sampana mpamantatra ny toetry ny andro.',
+  'unavailable': 'Tsy azo ny toetry ny andro.',
+  'update_fail': 'Tsy afaka manavao. Hamarino ny fifandraisana aminâ€™ny internet.',
+  'search': 'Hitady',
+  'search_hint': 'Hitady tanÃ na',
+  'my_position': 'Ny toerana misy ahy',
+  'other_results': 'Valiny hafa',
+  'search_world': 'Hitady Â« {q} Â» maneran-tany',
+  'gps_off': 'Alefaso ny GPS (localisation) aminâ€™ny finday.',
+  'gps_denied': 'Nolavina ny fahazoan-dalana hijery ny toerana.',
+  'gps_fail': 'Tsy hita ny toerana misy anao.',
+  'settings': 'Fikirakirana',
+
+  // Ciel (vos termes ; les lignes marquÃ©es Â« Ã  valider Â» sont des propositions nouvelles)
+  'c_sunny': 'Andro tsara',
+  'c_clear_night': 'Mazava ny lanitra',
+  'c_mostly_sunny': 'Andro tsara ny ankamaroany', // Ã  valider
+  'c_mostly_clear_night': 'Mazava ny ankamaroanâ€™ny lanitra', // Ã  valider
+  'c_partly': 'Misy rahona vitsivitsy',
+  'c_mostly_cloudy': 'Rakotra rahona ny ankamaroany', // Ã  valider
+  'c_cloudy': 'Manjombona',
+  'c_chance_showers': 'Mety hisy oram-baratra', // Ã  valider
+  'c_probable_showers': 'Ahiana hisy oram-baratra', // Ã  valider
+  'c_scattered_showers': 'Oram-baratra miely', // Ã  valider
+  'c_showers_l': 'Oram-baratra malefaka',
+  'c_showers': 'Oram-baratra',
+  'c_showers_h': 'Oram-baratra mahery',
+  'c_rain_l': 'Orana malefaka',
+  'c_rain_lm': 'Orana malefaka na antonony', // Ã  valider
+  'c_rain': 'Orana',
+  'c_rain_mh': 'Orana antonony na mahery', // Ã  valider
+  'c_rain_h': 'Oram-be mikija',
+  'c_thunder_chance': 'Mety hisy kotrokorana', // Ã  valider
+  'c_thunder_scattered': 'Kotrokorana miely', // Ã  valider
+  'c_thunder_isolated': 'Kotrokorana mitokana', // Ã  valider
+  'c_thundershower': 'Oram-baratra arahin-kotroka',
+  'c_thunder_rain_l': 'Orana malefaka arahin-kotroka',
+  'c_thunder': 'Orana arahin-kotroka',
+  'c_thunder_h': 'Orana arahin-kotroka sy havandra',
+  'c_windy': 'Rivotra mahery', // Ã  valider
+  'c_wind_rain': 'Rivotra mahery sy orana', // Ã  valider
+  'c_fog': 'Zavona',
+  'c_mist': 'Zavona manify', // Ã  valider
+  'c_snow': 'Oram-panala',
+
+  // Indice UV
+  'uv_low': 'Malefaka',
+  'uv_mod': 'Antonony',
+  'uv_high': 'Mahery',
+  'uv_vhigh': 'Mahery dia mahery',
+  'uv_ext': 'Tena mahery loatra',
+
+  // Jours
+  'd1': 'Alats.', 'd2': 'Tal.', 'd3': 'Alar.', 'd4': 'Alak.', 'd5': 'Zoma', 'd6': 'Asab.', 'd7': 'Alah.',
+  'dl1': 'Alatsinainy', 'dl2': 'Talata', 'dl3': 'Alarobia', 'dl4': 'Alakamisy', 'dl5': 'Zoma', 'dl6': 'Asabotsy', 'dl7': 'Alahady',
+  'today_lc': 'anio',
+  'tomorrow_lc': 'rahampitso',
+  'around': 'manodidina ny aminâ€™ny {h} ora',
+
+  // Conseils et risques
+  'adv_storm': 'Kotrokorana na rivotra mahery : mijanÃ²na aminâ€™ny toerana azo antoka ary fadio ny mivoaka raha tsy ilaina.',
+  'adv_rain': 'Ahiana hisy oram-be : mitondrÃ  aro-orana ary mitandrema aminâ€™ny lalana tondra-drano.',
+  'adv_heat': 'Mafana be ny andro : misotroa rano matetika ary fadio ny mitanina andro eo anelanelanâ€™ny aminâ€™ny 11 ora sy 3 ora tolakandro.',
+  'adv_uv': 'Mahery ny tarana-masoandro : miaro tena aminâ€™ny masoandro aminâ€™ny mitataovovonana.',
+  'adv_ok': 'Tony ny toetry ny andro : andro tsara hivoahana.',
+  'hz_cyc_t': 'Loza mitatao : Rivodoza',
+  'hz_cyc': 'Tafiodrivotra mety hahatratra {g} vinavinaina {when}. Araho ny filazana ofisialy avy aminâ€™ny sampana mpamantatra ny toetry ny andro ary mitadiava fialofana azo antoka.',
+  'hz_storm_t': 'Tafio-drivotra mahery',
+  'hz_storm': 'Tafiodrivotra mety hahatratra {g} vinavinaina {when}. Fadio ny mivoaka ary afatory tsara ny zavatra eny ivelany.',
+  'hz_wind_t': 'Rivotra mahery, mety hisy tafio-drivotra',
+  'hz_wind': 'Tafiodrivotra mety hahatratra {g} vinavinaina {when}.',
+  'hz_torr_t': 'Oram-be mikija',
+  'hz_torr': 'Manodidina ny {r} no vinavinaina ao anatinâ€™ny 24 ora. Tandindomin-doza aminâ€™ny tondra-drano : halaviro ny faritra iva.',
+  'hz_rain_t': 'Oram-be',
+  'hz_rain': 'Manodidina ny {r} no vinavinaina ao anatinâ€™ny 24 ora. Mety ho malama na tondra-drano ny lalana.',
+  'hz_burst_t': 'Orana mivatravatra',
+  'hz_burst2_t': 'Orana mivatravatra be',
+  'hz_burst': 'Manodidina ny {r} no vinavinaina ao anatinâ€™ny adiny iray {when}. Tandindomin-doza aminâ€™ny fiakaranâ€™ny rano.',
+
+  // Notifications
+  'n_on_t': 'Mandeha ny fampahafantarana',
+  'n_on': 'Hahazo ny toetry ny andro isaky ny maraina ianao, ary fampitandremana raha misy orana, kotrokorana, tafio-drivotra na rivodoza.',
+  'n_morning_t': 'Manao ahoana, ny toetry ny andro ao {city}',
+  'n_morning': '{label}, {temp} (ambany indrindra {min} / ambony indrindra {max}). Metysy hisy orana : {prob} %. {advice}{extra}',
+  'n_morning_day': '{label}, ambany indrindra {min} / ambony indrindra {max}. Mety hisy orana : {prob} %.',
+  'n_rain_t': 'Vinavinaina hisy orana ao {city}',
+  'n_rain': 'Mety hisy orana {p} % {when}. MitondrÃ  aro-orana.',
+  'n_storm_t': 'Vinavinaina hisy kotrokorana ao {city}',
+  'n_storm': 'Kotrokorana andrasana {when}. Mialofa aminâ€™ny toerana azo antoka.',
+  'n_hz_soon': 'Loza mitatao : {what}, manodidina ny aminâ€™ny {h} ora. Sokafy ny application raha hijery ny antsipiriany.',
+  'n_denied': 'Voasakana ny fampahafantarana : alefaso ao aminâ€™ny fikirakirana ny finday (Applications, MÃ©tÃ©o Assist, Notifications).',
+  'n_fail': 'Tsy nandeha ny fampahafantarana : {e}',
+
+  // Soleil
+  'sun_title': 'Fiposahana sy filentehanâ€™ny masoandro',
+  'sun_left_set': 'Hilentika ao anatinâ€™ny {t}',
+  'sun_left_rise': 'Hiposaka ao anatinâ€™ny {t}',
+  'sun_night': 'Alina ny andro',
+
+  // ParamÃ¨tres et prÃ©sentation
+  'welcome_tag': 'Ny toetry ny andro eo aminâ€™ny manodidina anao, manerana anâ€™i Madagasikara.',
+  'intro1_t': 'Tongasoa',
+  'intro1': 'MÃ©tÃ©o Assist dia manome anao ny vinavinanâ€™ny toetry ny andro ao aminâ€™ny tanÃ nanao, ny fokontaninao na ny vohitra misy anao.',
+  'intro2_t': 'Fampitandremana mahasoa',
+  'intro2': 'Raiso isaky ny maraina ny toetry ny andro, ary mahazoa fampitandremana raha misy orana, kotrokorana, tafio-drivotra na rivodoza.',
+  'intro3_t': 'Na dia tsy misy internet aza',
+  'intro3': 'Rehefa misy internet ianao dia mitahiry ny vinavina mandritra ny 3 andro manaraka ny application. Azonao jerena izany na tsy misy connexion aza.',
+  'next': 'Manaraka',
+  'start': 'Hanomboka',
+  'skip': 'Hidingana',
+  'offline_banner': 'Tsy misy internet : vinavina voatahiry taminâ€™ny {d} taminâ€™ny {t}.',
+  'no_data': 'Tsy misy internet ary tsy misy vinavina voatahiry. Midira aminâ€™ny internet indray mandeha mba hitahirizana ny vinavina mandritra ny 3 andro.',
+  'set_title': 'Fikirakirana',
+  'sec_units': 'Fandrefesana',
+  'u_temp': 'Maripana',
+  'u_wind': 'Hafainganam-pandehanâ€™ny rivotra',
+  'u_kn': 'kn',
+  'u_pressure': 'Tsindrin-drivotra',
+  'u_rain': 'Rotsakâ€™orana',
+  'u_time': 'Fisehonâ€™ny ora',
+  'sec_notif': 'Fampahafantarana',
+  'n_enable': 'Alefaso ny fampahafantarana',
+  'n_morning_sw': 'Famintinana isa-maraina',
+  'n_morning_time': 'Ora handefasana ny famintinana',
+  'n_alert_rain': 'Fampitandremana orana',
+  'n_alert_storm': 'Fampitandremana kotrokorana',
+  'n_alert_wind': 'Fampitandremana rivotra mahery',
+  'n_alert_cyc': 'Fampitandremana tafio-drivotra sy rivodoza',
+  'n_quiet': 'Ora fanginana',
+  'n_quiet_sub': 'Tsy misy fampahafantarana eo anelanelanâ€™ny aminâ€™ny 9 ora alina sy 6 ora maraina, afa-tsy ny loza mitatao',
+  'sec_loc': 'Toerana',
+  'l_gps': 'Ampiasao ny toerana misy ahy rehefa manokatra',
+  'l_default': 'TanÃ na fototra',
+  'l_refresh': 'Fanavaozana mandeha ho azy',
+  'l_watched': 'Toerana arahi-maso',
+  'l_watched_sub': 'Toerana {n} arahi-maso',
+  'sec_display': 'Fampisehoana',
+  'lang': 'Fiteny',
+  'text_size': 'Habenâ€™ny soratra',
+  'sec_help': 'Fanampiana',
+  'guide': 'Torohevitra momba ny rivodoza',
+  'sec_data': 'Angona sy tsiambaratelo',
+  'privacy': 'Tsiambaratelo',
+  'privacy_text': 'Tsy manana mpizara (serveur) na kaonty ity application ity : tsy mangataka mombamomba anao manokana izy.\n\nMba hampisehoana ny toetry ny andro, ny toerana misy anao (na ny tanÃ na nofidinao) dia alefa any aminâ€™ny sampana mpamantatra ny toetry ny andro an-tserasera mba hahazoana ny vinavina sy ny anaranâ€™ny toerana ihany. Tsy misy na inona na inona voatahiry any aminâ€™ny serveur.\n\nNy fikirakirana nataonao, ny toerana arahi-maso ary ny vinavina voatahiry dia mijanona ao aminâ€™ny findainao ihany.',
+  'clear_data': 'Hamafa ny angona',
+  'clear_confirm': 'Hamafa ny toerana arahi-maso, ny fikirakirana ary ny angona rehetra ato ?',
+  'reset': 'Hamerina ny fikirakirana voalohany',
+  'reset_confirm': 'Hamerina ny fikirakirana rehetra aminâ€™ny voalohany ? Voatahiry ihany ny toerana arahi-maso.',
+  'about': 'Mombamomba',
+  'about_text': 'MÃ©tÃ©o Assist dia application manampy aminâ€™ny fahafantarana ny toetry ny andro eto Madagasikara : vinavina isan-tanÃ na sy isam-pokontany, fampitandremana orana, kotrokorana, tafio-drivotra ary rivodoza.\n\nNy fampitandremana dia kajiana avy aminâ€™ny vinavina : tsy filazana ofisialy ireo.\n\nTetikasa fianarana.',
+  'cancel': 'Hanafoana',
+  'confirm': 'Eny / Hanamafy',
+  'watched_title': 'Toerana arahi-maso',
+  'watched_info': 'Mahazo fampitandremana momba ireo toerana ireo ianao na dia any an-kafa aza (5 farafahabetsany).',
+  'watched_add': 'Hanampy toerana',
+  'watched_empty': 'Tsy misy toerana arahi-maso.',
+  'watched_max': '5 farafahabetsany no azo ampidirina.',
+};
+=== lib\widgets\sun_arc.dart ===
+import 'dart:math' as math;
+import 'package:material_ui/material_ui.dart';
+import '../settings/strings.dart';
+
+/// Trajet du soleil entre le lever et le coucher, avec sa position actuelle.
+class SunArcCard extends StatefulWidget {
+  final DateTime sunrise, sunset;
+  final String Function(DateTime) fmt;
+  const SunArcCard({super.key, required this.sunrise, required this.sunset, required this.fmt});
+  @override
+  State<SunArcCard> createState() => _SunArcCardState();
+}
+
+class _SunArcCardState extends State<SunArcCard> with TickerProviderStateMixin {
+  late final AnimationController _enter =
+  AnimationController(vsync: this, duration: const Duration(milliseconds: 1800))..forward();
+  late final AnimationController _pulse =
+  AnimationController(vsync: this, duration: const Duration(seconds: 2))..repeat(reverse: true);
+
+  @override
+  void dispose() {
+    _enter.dispose();
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  double get _progress {
+    final total = widget.sunset.difference(widget.sunrise).inSeconds;
+    if (total <= 0) return 0;
+    return (DateTime.now().difference(widget.sunrise).inSeconds / total).clamp(0.0, 1.0);
+  }
+
+  bool get _night {
+    final now = DateTime.now();
+    return now.isBefore(widget.sunrise) || now.isAfter(widget.sunset);
+  }
+
+  String _dur(Duration d) {
+    final m = d.inMinutes % 60;
+    return d.inHours > 0 ? '${d.inHours} h ${m.toString().padLeft(2, '0')} min' : '$m min';
+  }
+
+  String get _status {
+    final now = DateTime.now();
+    if (now.isBefore(widget.sunrise)) return tr('sun_left_rise', {'t': _dur(widget.sunrise.difference(now))});
+    if (now.isAfter(widget.sunset)) return tr('sun_night');
+    return tr('sun_left_set', {'t': _dur(widget.sunset.difference(now))});
+  }
+
+  Widget _time(IconData icon, String label, String value, CrossAxisAlignment al) {
+    final t = Theme.of(context).textTheme;
+    return Column(crossAxisAlignment: al, children: [
+      Row(children: [Icon(icon, size: 18, color: Colors.white70), const SizedBox(width: 6), Text(label, style: t.bodySmall)]),
+      Text(value, style: t.titleSmall),
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    final reduced = MediaQuery.of(context).disableAnimations;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(tr('sun_title'), style: t.titleMedium),
+      const SizedBox(height: 8),
+      SizedBox(
+        height: 112,
+        width: double.infinity,
+        child: ListenableBuilder(
+          listenable: Listenable.merge([_enter, _pulse]),
+          builder: (context, _) => CustomPaint(
+            painter: _ArcPainter(
+              progress: _progress,
+              night: _night,
+              enter: reduced ? 1.0 : _enter.value,
+              pulse: reduced ? 0.5 : _pulse.value,
+            ),
+          ),
+        ),
+      ),
+      Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        _time(Icons.wb_twilight, tr('sunrise'), widget.fmt(widget.sunrise), CrossAxisAlignment.start),
+        _time(Icons.nights_stay_outlined, tr('sunset'), widget.fmt(widget.sunset), CrossAxisAlignment.end),
+      ]),
+      const SizedBox(height: 8),
+      Center(child: Text(_status, style: t.bodyMedium)),
+    ]);
+  }
+}
+
+class _ArcPainter extends CustomPainter {
+  final double progress;
+  final bool night;
+  final double enter, pulse; // valeurs de 0 Ã  1
+  _ArcPainter({required this.progress, required this.night, required this.enter, required this.pulse});
+
+  Offset _at(Size s, double th) {
+    final cx = s.width / 2, base = s.height - 14, rx = s.width / 2 - 18, ry = s.height - 34;
+    return Offset(cx - rx * math.cos(th), base - ry * math.sin(th));
+  }
+
+  @override
+  void paint(Canvas canvas, Size s) {
+    final base = s.height - 14;
+    canvas.drawLine(Offset(8, base), Offset(s.width - 8, base), Paint()..color = Colors.white38..strokeWidth = 1.2);
+
+    // trajectoire en pointillÃ©s
+    final track = Path();
+    for (var i = 0; i <= 60; i++) {
+      final o = _at(s, math.pi * i / 60);
+      i == 0 ? track.moveTo(o.dx, o.dy) : track.lineTo(o.dx, o.dy);
+    }
+    final dash = Paint()..color = Colors.white54..style = PaintingStyle.stroke..strokeWidth = 1.6;
+    for (final m in track.computeMetrics()) {
+      for (var d = 0.0; d < m.length; d += 10) {
+        canvas.drawPath(m.extractPath(d, math.min(d + 5, m.length)), dash);
+      }
+    }
+
+    // le soleil avance du lever jusqu'Ã  sa position actuelle
+    final p = progress * Curves.easeOutCubic.transform(enter);
+    final th = math.pi * p;
+    if (p > 0.01) {
+      final done = Path();
+      for (var i = 0; i <= 40; i++) {
+        final o = _at(s, th * i / 40);
+        i == 0 ? done.moveTo(o.dx, o.dy) : done.lineTo(o.dx, o.dy);
+      }
+      canvas.drawPath(done, Paint()..color = const Color(0xFFFFC53D)..style = PaintingStyle.stroke..strokeWidth = 3..strokeCap = StrokeCap.round);
+    }
+
+    final pos = _at(s, th);
+    final warm = Color.lerp(const Color(0xFFFF8A3D), const Color(0xFFFFD54F), math.sin(th).clamp(0.0, 1.0))!;
+    if (night) {
+      canvas.drawCircle(pos, 8, Paint()..color = Colors.white54..style = PaintingStyle.stroke..strokeWidth = 2);
+    } else {
+      final gr = 16 + 6 * pulse;
+      canvas.drawCircle(pos, gr, Paint()..shader = RadialGradient(colors: [warm.withAlpha(150), warm.withAlpha(0)]).createShader(Rect.fromCircle(center: pos, radius: gr)));
+      canvas.drawCircle(pos, 9, Paint()..color = warm);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ArcPainter old) => true;
+}
+=== lib\widgets\weather_effects.dart ===
+import 'dart:math' as math;
+import 'package:material_ui/material_ui.dart';
+
+enum Effect { none, rain, storm, sun }
+
+Effect effectFor(int code, bool isDay) {
+  if (code >= 95) return Effect.storm;
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return Effect.rain;
+  if (code <= 2 && isDay) return Effect.sun;
+  return Effect.none;
+}
+
+// Pas d'animation si l'utilisateur les a dÃ©sactivÃ©es dans Android.
+bool _reduced(BuildContext c) => MediaQuery.of(c).disableAnimations;
+
+/// Pluie sur tout l'Ã©cran (avec des Ã©clairs pour l'orage), derriÃ¨re les cartes.
+class RainOverlay extends StatefulWidget {
+  final int code;
+  const RainOverlay({super.key, required this.code});
+  @override
+  State<RainOverlay> createState() => _RainOverlayState();
+}
+
+class _RainOverlayState extends State<RainOverlay> with SingleTickerProviderStateMixin {
+  late final AnimationController _c =
+  AnimationController(vsync: this, duration: const Duration(seconds: 10))..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fx = effectFor(widget.code, true);
+    if ((fx != Effect.rain && fx != Effect.storm) || _reduced(context)) {
+      return const SizedBox.shrink();
+    }
+    final n = widget.code >= 95 ? 120 : widget.code >= 80 ? 100 : widget.code >= 61 ? 75 : 40;
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: AnimatedBuilder(
+          animation: _c,
+          builder: (context, _) => CustomPaint(
+            size: Size.infinite,
+            painter: _RainPainter(_c.value, n, fx == Effect.storm),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RainPainter extends CustomPainter {
+  final double t; // avancement de l'animation, de 0 Ã  1
+  final int n;
+  final bool storm;
+  _RainPainter(this.t, this.n, this.storm);
+
+  // x, phase, tours par cycle (entier : pas de saut), longueur
+  static final _seeds = () {
+    final r = math.Random(11);
+    return List.generate(130, (_) => [r.nextDouble(), r.nextDouble(), 5.0 + r.nextInt(4), 14 + r.nextDouble() * 14]);
+  }();
+
+  @override
+  void paint(Canvas canvas, Size s) {
+    final p = Paint()
+      ..color = Colors.white.withAlpha(storm ? 130 : 100)
+      ..strokeWidth = 1.3
+      ..strokeCap = StrokeCap.round;
+    for (var i = 0; i < n; i++) {
+      final d = _seeds[i];
+      final prog = (t * d[2] + d[1]) % 1.0;
+      final len = d[3];
+      final y = prog * (s.height + len) - len;
+      final x = d[0] * (s.width + 80) - 40 - prog * s.height * 0.10;
+      canvas.drawLine(Offset(x, y), Offset(x - len * 0.2, y + len), p);
+    }
+    if (storm) {
+      final v = t;
+      final flash = (v > 0.30 && v < 0.315) || (v > 0.335 && v < 0.345) || (v > 0.78 && v < 0.79);
+      if (flash) canvas.drawRect(Offset.zero & s, Paint()..color = Colors.white.withAlpha(60));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _RainPainter old) => true;
+}
+
+/// Halo lumineux et rayons qui tournent autour de l'icÃ´ne du soleil.
+class SunHalo extends StatefulWidget {
+  final bool active;
+  final Widget child;
+  const SunHalo({super.key, required this.active, required this.child});
+  @override
+  State<SunHalo> createState() => _SunHaloState();
+}
+
+class _SunHaloState extends State<SunHalo> with SingleTickerProviderStateMixin {
+  late final AnimationController _c =
+  AnimationController(vsync: this, duration: const Duration(seconds: 12))..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.active || _reduced(context)) return widget.child;
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.center,
+      children: [
+        Positioned(
+          left: -46, right: -46, top: -46, bottom: -46,
+          child: IgnorePointer(
+            child: AnimatedBuilder(
+              animation: _c,
+              builder: (context, _) => CustomPaint(painter: _HaloPainter(_c.value)),
+            ),
+          ),
+        ),
+        widget.child,
+      ],
+    );
+  }
+}
+
+class _HaloPainter extends CustomPainter {
+  final double t;
+  _HaloPainter(this.t);
+
+  @override
+  void paint(Canvas canvas, Size s) {
+    final c = s.center(Offset.zero);
+    final r0 = math.min(s.width, s.height) / 2;
+    final pulse = 0.5 + 0.5 * math.sin(t * 2 * math.pi * 4);
+    final glow = Paint()
+      ..shader = const RadialGradient(colors: [Color(0x55FFE08A), Color(0x00FFE08A)])
+          .createShader(Rect.fromCircle(center: c, radius: r0));
+    canvas.drawCircle(c, r0 * (0.92 + 0.08 * pulse), glow);
+    final ray = Paint()
+      ..color = const Color(0xAAFFE9A8)
+      ..strokeWidth = 2.4
+      ..strokeCap = StrokeCap.round;
+    for (var i = 0; i < 12; i++) {
+      final a = i * 2 * math.pi / 12 + t * 2 * math.pi / 12; // 12 rayons : rotation sans saut
+      final d = Offset(math.cos(a), math.sin(a));
+      canvas.drawLine(c + d * (r0 * 0.58), c + d * (r0 * (0.72 + 0.08 * pulse)), ray);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _HaloPainter old) => true;
+}
+=== android\app\src\main\AndroidManifest.xml ===
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <application
+        android:label="MÃ©tÃ©o Assist"
+        android:name="${applicationName}"
+        android:icon="@mipmap/ic_launcher">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            <!-- Specifies an Android theme to apply to this Activity as soon as
+                 the Android process has started. This theme is visible to the user
+                 while the Flutter UI initializes. After that, this theme continues
+                 to determine the Window background behind the Flutter UI. -->
+            <meta-data
+              android:name="io.flutter.embedding.android.NormalTheme"
+              android:resource="@style/NormalTheme"
+              />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <!-- Don't delete the meta-data below.
+             This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+
+        <receiver android:exported="false"
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />
+        <receiver android:exported="false"
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+            </intent-filter>
+        </receiver>
+    </application>
+    <!-- Required to query activities that can process text, see:
+         https://developer.android.com/training/package-visibility and
+         https://developer.android.com/reference/android/content/Intent#ACTION_PROCESS_TEXT.
+
+         In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT"/>
+            <data android:mimeType="text/plain"/>
+        </intent>
+    </queries>
+</manifest>
+=== android\app\build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("kotlin-android")
+    id("com.google.gms.google-services")
+    // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
+    id("dev.flutter.flutter-gradle-plugin")
+}
+
+android {
+    namespace = "com.example.meteo_assist"
+    compileSdk = 37
+    ndkVersion = flutter.ndkVersion
+
+    compileOptions {
+        isCoreLibraryDesugaringEnabled = true
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        }
+    }
+
+    defaultConfig {
+        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
+        applicationId = "com.example.meteo_assist"
+        // You can update the following values to match your application needs.
+        // For more information, see: https://flutter.dev/to/review-gradle-config.
+        minSdk = flutter.minSdkVersion
+        targetSdk = flutter.targetSdkVersion
+        versionCode = flutter.versionCode
+        versionName = flutter.versionName
+    }
+
+    buildTypes {
+        release {
+            // TODO: Add your own signing config for the release build.
+            // Signing with the debug keys for now, so `flutter run --release` works.
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+}
+
+flutter {
+    source = "../.."
+}
+
+dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+}
+=== android\settings.gradle.kts ===
+pluginManagement {
+    val flutterSdkPath =
+        run {
+            val properties = java.util.Properties()
+            file("local.properties").inputStream().use { properties.load(it) }
+            val flutterSdkPath = properties.getProperty("flutter.sdk")
+            require(flutterSdkPath != null) { "flutter.sdk not set in local.properties" }
+            flutterSdkPath
+        }
+
+    includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
+
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+plugins {
+    id("dev.flutter.flutter-plugin-loader") version "1.0.0"
+    id("com.android.application") version "9.3.1" apply false
+    id("org.jetbrains.kotlin.android") version "2.4.20" apply false
+    id("com.google.gms.google-services") version "4.6.0" apply false
+}
+
+include(":app")
+=== pubspec.yaml ===
+name: meteo_assist
+description: Assistant mÃ©tÃ©o pour Madagascar.
+publish_to: 'none'
+version: 1.0.2+3
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.6.0
+  google_fonts: ^9.0.0
+  shared_preferences: ^2.5.6
+  geolocator: ^14.1.2
+  flutter_local_notifications: ^23.0.4
+  workmanager: ^0.10.10
+  timezone: ^0.11.2
+  firebase_core: ^3.8.0
+  firebase_messaging: ^15.1.5
+  flutter_map: ^7.0.2
+  latlong2: ^0.9.1
+  url_launcher: ^6.3.1
+
+  material_ui: any
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/logo.png

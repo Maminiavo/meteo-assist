@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "383907168176",
+    "project_id": "meteo-assist-7607d",
+    "storage_bucket": "meteo-assist-7607d.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:383907168176:android:dd14b770e640ed963ea075",
+        "android_client_info": {
+          "package_name": "com.example.meteo_assist"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAEGAMYpV6aWwL7W0THcaLCk42TjfQS9Sc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
